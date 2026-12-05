@@ -29,7 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 RELEASE = ROOT / "release"
-VERSION = "1.3"
+VERSION = "1.4"
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")

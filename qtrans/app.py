@@ -1,8 +1,10 @@
 """程式主體：把熱鍵、選取擷取、翻譯引擎與介面接起來。"""
 from __future__ import annotations
 
+import itertools
 import re
 import sys
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
@@ -13,11 +15,15 @@ from . import config as cfgmod
 from . import engines as enginesmod
 from . import hotkeys as hotkeysmod
 from . import keyvault
+from . import explain as explainmod
+from . import ocr as ocrmod
 from .history import History
+from .ocr import ImagePayload
 from .icons import app_icon
 from .ui_main import MainWindow
 from .ui_popup import PopupWindow, SelectionBadge
 from .ui_settings import SettingsDialog
+from .ui_snip import SnipController, load_image_file, prepare_image
 from .worker import Translator
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -75,6 +81,36 @@ class _CaptureTask(QRunnable):
         self.signals.captured.emit(text, self.action)
 
 
+class _OcrSignals(QObject):
+    done = Signal(int, object)     # (req_id, ocr.OcrResult)
+    failed = Signal(int, str)      # (req_id, 錯誤訊息)
+
+
+class _OcrTask(QRunnable):
+    """在背景辨識圖片文字。雲端辨識要幾秒，Windows OCR 也要上百毫秒。"""
+
+    def __init__(self, req_id: int, payload, cfg: dict,
+                 signals: _OcrSignals, cancel: threading.Event):
+        super().__init__()
+        self.req_id, self.payload, self.cfg = req_id, payload, cfg
+        self.signals, self.cancel = signals, cancel
+
+    def run(self) -> None:
+        try:
+            result = ocrmod.recognize(self.payload, self.cfg, self.cancel)
+        except enginesmod.Cancelled:
+            return
+        except Exception as exc:
+            if not self.cancel.is_set():
+                self.signals.failed.emit(self.req_id, str(exc) or type(exc).__name__)
+            return
+        if not self.cancel.is_set():
+            self.signals.done.emit(self.req_id, result)
+
+
+_ocr_counter = itertools.count(1)
+
+
 # --------------------------------------------------------------------------
 class QTransApp(QObject):
     def __init__(self, qapp: QApplication):
@@ -100,10 +136,12 @@ class QTransApp(QObject):
         self.popup.retranslate_requested.connect(self._on_popup_retranslate)
         self.popup.speak_requested.connect(self._on_popup_speak)
         self.popup.open_main_requested.connect(self._on_popup_to_main)
+        self.popup.mode_switch_requested.connect(self._on_popup_mode_switch)
 
         # 選取即翻譯用的小圖示
         self.badge = SelectionBadge()
         self.badge.clicked.connect(self._on_badge_clicked)
+        self.badge.explain_clicked.connect(self._on_badge_explain)
         self._badge_text = ""
 
         self.main = MainWindow(self.cfg, self.history)
@@ -111,6 +149,28 @@ class QTransApp(QObject):
         self.main.speak_requested.connect(self._speak)
         self.main.settings_requested.connect(self.open_settings)
         self.main.clear_history_requested.connect(lambda: self.history and self.history.clear())
+        self.main.snip_requested.connect(lambda: self.start_snip(origin="main"))
+        self.main.image_requested.connect(lambda img: self._start_ocr(img, origin="main"))
+        self.main.explain_requested.connect(
+            lambda text, eng, tgt: self._explain(text, None, eng, tgt, origin="main"))
+        self.main.explain_snip_requested.connect(
+            lambda: self.start_snip(origin="main", purpose="explain"))
+        self.main.explain_image_requested.connect(
+            lambda img: self._explain_image(img, origin="main"))
+
+        # 截圖／圖片翻譯
+        self.snipper = SnipController(self)
+        self.snipper.captured.connect(self._on_snip_captured)
+        self.snipper.cancelled.connect(self._on_snip_cancelled)
+        self._snip_origin = "popup"
+        self._snip_purpose = "translate"            # "translate"（OCR→翻譯）或 "explain"
+        self._explain_reqs: set[int] = set()        # 哪些請求是解釋模式
+        self._explain_ctx: dict | None = None       # 最近一次解釋的內容，換引擎重跑用
+        self._ocr_signals = _OcrSignals(self)
+        self._ocr_signals.done.connect(self._on_ocr_done)
+        self._ocr_signals.failed.connect(self._on_ocr_failed)
+        self._ocr_pending: dict[int, str] = {}      # req_id -> "popup" / "main"
+        self._ocr_cancel: threading.Event | None = None
 
         self._capture_signals = _CaptureSignals(self)
         self._capture_signals.captured.connect(self._on_captured)
@@ -156,6 +216,16 @@ class QTransApp(QObject):
         act_popup.triggered.connect(lambda: self._on_hotkey_action("popup"))
         act_main = menu.addAction(f"開啟主視窗　{hotkeysmod.describe(hk.get('main'))}")
         act_main.triggered.connect(self._show_main)
+        self.act_snip = menu.addAction(f"截圖翻譯　{hotkeysmod.describe(hk.get('ocr'))}")
+        self.act_snip.triggered.connect(lambda: self.start_snip(origin="popup"))
+        menu.addAction("翻譯圖片檔…").triggered.connect(self._open_image_from_tray)
+        self.act_explain = menu.addAction(
+            f"💡 解釋選取文字　{hotkeysmod.describe(hk.get('explain'))}")
+        self.act_explain.triggered.connect(lambda: self._on_hotkey_action("explain"))
+        self.act_explain_snip = menu.addAction(
+            f"💡 截圖解釋　{hotkeysmod.describe(hk.get('explain_snip'))}")
+        self.act_explain_snip.triggered.connect(
+            lambda: self.start_snip(origin="popup", purpose="explain"))
         menu.addSeparator()
 
         # 直接放在系統匣，開關和現況一眼看得到，不必翻設定
@@ -180,7 +250,9 @@ class QTransApp(QObject):
 
     def _start_hotkeys(self) -> None:
         hk = self.cfg.get("hotkeys", {})
-        bindings = {k: hk.get(k) for k in ("popup", "main", "speak") if isinstance(hk.get(k), dict)}
+        bindings = {k: hk.get(k) for k in ("popup", "main", "speak", "ocr",
+                                            "explain", "explain_snip")
+                    if isinstance(hk.get(k), dict)}
         sel = self.cfg.get("select_to_translate", {}) or {}
         self.hotkeys.start(
             bindings,
@@ -189,6 +261,7 @@ class QTransApp(QObject):
             watch_mouse=bool(sel.get("enabled", False)),
             min_drag_px=int(sel.get("min_drag_px", 12)),
             cooldown=float(sel.get("cooldown_seconds", 0.8)),
+            multi_click=bool(sel.get("detect_double_click", True)),
         )
         if self.hotkeys.failed:
             QTimer.singleShot(1200, lambda: self.tray.showMessage(
@@ -202,6 +275,11 @@ class QTransApp(QObject):
     def _on_hotkey_action(self, action: str) -> None:
         if action == "double_ctrl":
             action = "main"
+
+        if action in ("ocr", "explain_snip"):
+            # 截圖不需要取選取文字，也不要碰剪貼簿
+            self.start_snip(purpose="explain" if action == "explain_snip" else "translate")
+            return
 
         if action == "mouse_select":
             sel = self.cfg.get("select_to_translate", {}) or {}
@@ -250,6 +328,17 @@ class QTransApp(QObject):
         if action == "speak":
             if text:
                 self._speak(text, guess_lang(text))
+            return
+
+        if action == "explain":
+            if not text:
+                self.tray.showMessage("沒有抓到文字",
+                                      "請先用滑鼠選取要解釋的文字，再按熱鍵。\n"
+                                      "圖片或選不到字的地方，請用「截圖解釋」。",
+                                      app_icon(), 3500)
+                return
+            self._explain(text, None, "", self.cfg.get("target_lang", "zh-TW"),
+                          origin="popup")
             return
 
         if action == "main":
@@ -304,30 +393,47 @@ class QTransApp(QObject):
             self._debug_select("→ 略過：超過最多字數")
             return          # 整篇文章通常不是想即時翻譯的對象
 
-        # 選到的已經是目標語言就不要吵（例如中文介面裡隨手框選中文）
-        if sel.get("skip_if_target_lang", True):
-            if same_lang(guess_lang(text), self.cfg.get("target_lang", "zh-TW")):
-                self._debug_select("→ 略過：偵測到的語言就是目標語言")
-                return
-
         # 沒有任何可辨識的文字（純數字、符號、路徑）也跳過
         if not any(ch.isalpha() for ch in text):
             self._debug_select("→ 略過：沒有任何字母")
             return
 
-        self._debug_select(f"→ 執行：{sel.get('mode', 'icon')}")
-        self._badge_text = text
         mode = (sel.get("mode", "icon") or "icon").lower()
+        can_explain = bool(explainmod.available(self.cfg))
+
+        # 選到的已經是目標語言（例如在中文對話裡框選中文）：翻譯沒有意義。
+        # 舊版在這裡直接安靜略過，結果使用者在 Claude、LINE 這類中文對話裡
+        # 框選時圖示永遠不出現，看起來像是功能壞了。
+        # 小圖示模式下改成只給「💡 解釋」；沒有 AI 引擎可解釋時才略過。
+        explain_only = False
+        if sel.get("skip_if_target_lang", True):
+            if same_lang(guess_lang(text), self.cfg.get("target_lang", "zh-TW")):
+                if (mode == "icon" and can_explain
+                        and sel.get("offer_explain_for_target", True)):
+                    explain_only = True
+                    self._debug_select("→ 目標語言：只顯示解釋按鈕")
+                else:
+                    self._debug_select("→ 略過：偵測到的語言就是目標語言")
+                    return
+
+        self._debug_select(f"→ 執行：{mode}")
+        self._badge_text = text
         if mode == "translate":
             self._translate_selection(text)
         elif mode == "speak":
             self._speak(text, guess_lang(text))
         else:
-            self.badge.pop_at_cursor()
+            self.badge.pop_at_cursor(translate=not explain_only, explain=can_explain)
 
     def _on_badge_clicked(self) -> None:
         if self._badge_text:
             self._translate_selection(self._badge_text)
+
+    def _on_badge_explain(self) -> None:
+        if self._badge_text:
+            self.popup.show_at_cursor()
+            self._explain(self._badge_text, None, "",
+                          self.cfg.get("target_lang", "zh-TW"), origin="popup")
 
     def _translate_selection(self, text: str) -> None:
         self.popup.refresh_engines(self.cfg.get("engine", "google_free"))
@@ -337,6 +443,157 @@ class QTransApp(QObject):
         self._translate(text, self.popup.current_engine(),
                         self.cfg.get("source_lang", "auto"),
                         self.popup.current_target(), origin="popup")
+
+    # ------------------------------------------------------ 截圖／圖片翻譯
+    def start_snip(self, origin: str = "popup", purpose: str = "translate") -> None:
+        """開始框選螢幕範圍。先收起自己的視窗，免得把它們也截進去。
+
+        origin：熱鍵與系統匣觸發的結果顯示在滑鼠旁的彈窗；
+                從主視窗按的，結果回到主視窗。
+        """
+        if self.snipper.active:
+            return
+        self._snip_origin = "main" if origin == "main" else "popup"
+        self._snip_purpose = "explain" if purpose == "explain" else "translate"
+        if self.popup.isVisible():
+            self.popup.hide()
+        self.snipper.start(delay_ms=180)
+
+    def _on_snip_captured(self, image, _anchor) -> None:
+        if self._snip_origin == "main":
+            self._show_main()
+        if self._snip_purpose == "explain":
+            self._explain_image(image, origin=self._snip_origin)
+        else:
+            self._start_ocr(image, origin=self._snip_origin)
+
+    def _on_snip_cancelled(self) -> None:
+        if self._snip_origin == "main":
+            self._show_main()
+
+    def _open_image_from_tray(self) -> None:
+        self._show_main()
+        self.main.open_image_file()
+
+    def _start_ocr(self, image, origin: str) -> None:
+        """圖片 → 文字。辨識完成後交給一般的翻譯流程。"""
+        if isinstance(image, str):
+            image = load_image_file(image)
+        if isinstance(image, ImagePayload):      # 已經處理好的（解釋模式切回翻譯）
+            payload = image
+        else:
+            payload = prepare_image(image) if image is not None else None
+        if payload is None:
+            self.tray.showMessage("無法讀取圖片", "這個檔案不是支援的圖片格式，或檔案已損毀。",
+                                  app_icon(), 3500)
+            return
+
+        # 新的辨識開始，舊的辨識和翻譯都不必再跑完
+        if self._ocr_cancel is not None:
+            self._ocr_cancel.set()
+        self._ocr_pending.clear()
+        self.translator.cancel_pending()
+        self._pending.clear()
+
+        self._last_source = ""      # 辨識完成前，彈窗換引擎不要重譯上一段文字
+        cancel = threading.Event()
+        self._ocr_cancel = cancel
+        req_id = next(_ocr_counter)
+        self._ocr_pending[req_id] = origin
+
+        if origin == "popup":
+            self.popup.refresh_engines(self.cfg.get("engine", "google_free"))
+            self.popup.set_target_lang(self.cfg.get("target_lang", "zh-TW"))
+            self.popup.show_recognizing()
+            self.popup.show_at_cursor()
+        else:
+            self.main.show_recognizing()
+
+        QThreadPool.globalInstance().start(
+            _OcrTask(req_id, payload, self.cfg, self._ocr_signals, cancel))
+
+    def _on_ocr_done(self, req_id: int, result) -> None:
+        origin = self._ocr_pending.pop(req_id, None)
+        if origin is None:
+            return
+        text = (result.text or "").strip()
+        if not text:
+            message = "圖片裡沒有辨識到文字。可以框大一點、或換用 Gemini 視覺辨識再試一次。"
+            if origin == "popup":
+                self.popup.show_error(message)
+            else:
+                self.main.show_error(message)
+            return
+
+        if origin == "popup":
+            self.popup.show_loading(text)
+            self.popup.set_ocr_note(f"📷 {result.engine}")
+            self._translate(text, self.popup.current_engine(),
+                            self.cfg.get("source_lang", "auto"),
+                            self.popup.current_target(), origin="popup")
+        else:
+            self.main.load_pair(text, "")
+            self.main.statusBar().showMessage(f"📷 已辨識圖片文字（{result.engine}）", 6000)
+            self._translate(text, self.main.engine_box.currentData(),
+                            self.main.src_box.currentData(),
+                            self.main.tgt_box.currentData(), origin="main")
+
+    def _on_ocr_failed(self, req_id: int, message: str) -> None:
+        origin = self._ocr_pending.pop(req_id, None)
+        if origin == "popup":
+            self.popup.show_error(message, title="文字辨識失敗")
+        elif origin == "main":
+            self.main.show_error(message, title="文字辨識失敗")
+
+    # ------------------------------------------------------------ 解釋模式
+    def _cancel_ocr(self) -> None:
+        if self._ocr_pending:
+            self._ocr_pending.clear()
+            if self._ocr_cancel is not None:
+                self._ocr_cancel.set()
+
+    def _explain_image(self, image, origin: str) -> None:
+        payload = prepare_image(image) if image is not None else None
+        if payload is None:
+            self.tray.showMessage("無法讀取圖片", "這個檔案不是支援的圖片格式，或檔案已損毀。",
+                                  app_icon(), 3500)
+            return
+        engine = (self.popup.current_engine() if origin == "popup"
+                  else self.main.engine_box.currentData())
+        tgt = (self.cfg.get("target_lang", "zh-TW") if origin == "popup"
+               else self.main.tgt_box.currentData())
+        self._explain("", payload, engine or "", tgt or "zh-TW", origin=origin)
+
+    def _explain(self, text: str, image, engine_id: str, tgt: str, origin: str) -> None:
+        """請 LLM 說明內容。text 與 image 給一個就好；圖片直接給模型看，不先 OCR。"""
+        self._cancel_ocr()
+        self._explain_ctx = {"text": text, "image": image}
+        self._last_source = text
+        if origin == "popup":
+            self.popup.set_mode("explain")
+            self.popup.refresh_engines(self.cfg.get("engine", "google_free"))
+            self.popup.set_target_lang(tgt)
+            if image is not None:
+                self.popup.show_explaining_image()
+            else:
+                self.popup.show_loading(text)
+            if not self.popup.isVisible():
+                self.popup.show_at_cursor()
+            engine_id = engine_id or self.popup.current_engine()
+        else:
+            self.main.show_explaining(has_image=image is not None)
+        req_id = self.translator.explain(text, image, engine_id or "", tgt)
+        self._pending[req_id] = origin
+        self._explain_reqs.add(req_id)
+
+    def _finish_explain(self, req_id: int, origin: str, result) -> None:
+        if origin == "popup":
+            self.popup.show_result(result)
+        else:
+            self.main.show_explain_result(result)
+        if self.history:
+            source = result.source_text or "📷（圖片）"
+            self.history.add(source, result.text, "", "explain", f"💡 {result.engine}")
 
     # ------------------------------------------------------------ 翻譯流程
     def _resolve_target(self, text: str, engine_id: str, tgt: str) -> str:
@@ -359,9 +616,13 @@ class QTransApp(QObject):
 
     def _translate(self, text: str, engine_id: str, src: str, tgt: str,
                    origin: str, is_retry: bool = False) -> None:
+        if origin == "popup":
+            self.popup.set_mode("translate")
         if not is_retry:
             self._last_source = text
             self._swap_tried = False
+            # 圖片還在辨識時使用者又翻了別的文字：舊的辨識結果不要再跳出來蓋掉
+            self._cancel_ocr()
 
         resolved = self._resolve_target(text, engine_id, tgt)
         is_llm = bool((cls := enginesmod.ENGINES.get(engine_id)) and cls.is_llm)
@@ -399,6 +660,11 @@ class QTransApp(QObject):
         origin = self._pending.pop(req_id, None)
         self.translator.finish(req_id)
         if origin is None:
+            self._explain_reqs.discard(req_id)
+            return
+        if req_id in self._explain_reqs:
+            self._explain_reqs.discard(req_id)
+            self._finish_explain(req_id, origin, result)
             return
 
         # 自動換目標語言：原文本來就是目標語言時，改譯為備用語言（中英互譯很常用）
@@ -437,13 +703,20 @@ class QTransApp(QObject):
     def _on_translation_failed(self, req_id: int, message: str) -> None:
         origin = self._pending.pop(req_id, None)
         self.translator.finish(req_id)
+        title = "解釋失敗" if req_id in self._explain_reqs else "翻譯失敗"
+        self._explain_reqs.discard(req_id)
         if origin == "popup":
-            self.popup.show_error(message)
+            self.popup.show_error(message, title=title)
         elif origin == "main":
-            self.main.show_error(message)
+            self.main.show_error(message, title=title)
 
     # ------------------------------------------------------------ 介面事件
     def _on_popup_retranslate(self, engine_id: str, target: str) -> None:
+        # 解釋模式下換引擎或換語言：用新的設定重新解釋同一段內容
+        if getattr(self.popup, "mode", "translate") == "explain" and self._explain_ctx:
+            ctx = self._explain_ctx
+            self._explain(ctx["text"], ctx["image"], engine_id, target, origin="popup")
+            return
         if not self._last_source:
             return
         self._swap_tried = True   # 使用者手動指定，不要再自動改語言
@@ -451,6 +724,28 @@ class QTransApp(QObject):
         self._translate(self._last_source, engine_id,
                         self.cfg.get("source_lang", "auto"), target,
                         origin="popup", is_retry=True)
+
+    def _on_popup_mode_switch(self, mode: str) -> None:
+        """彈窗上方的「💡 解釋／譯 翻譯」切換：同一段內容換另一種處理。"""
+        engine = self.popup.current_engine()
+        target = self.popup.current_target()
+        if mode == "explain":
+            text = self._last_source or getattr(self.popup, "_source_text", "")
+            image = None
+            if not text and self._explain_ctx:
+                image = self._explain_ctx.get("image")
+            if not text and image is None:
+                return
+            self._explain(text, image, engine, target, origin="popup")
+            return
+        ctx = self._explain_ctx or {}
+        text = ctx.get("text") or self._last_source
+        if text:
+            self.popup.show_loading(text)
+            self._translate(text, engine, self.cfg.get("source_lang", "auto"),
+                            target, origin="popup")
+        elif ctx.get("image") is not None:
+            self._start_ocr(ctx["image"], origin="popup")   # 圖片：先辨識文字再翻譯
 
     def _on_popup_speak(self, source: bool = True) -> None:
         if source:
@@ -578,6 +873,14 @@ class QTransApp(QObject):
         if len(actions) >= 2:
             actions[0].setText(f"翻譯選取文字　{hotkeysmod.describe(hk.get('popup'))}")
             actions[1].setText(f"開啟主視窗　{hotkeysmod.describe(hk.get('main'))}")
+        snip = getattr(self, "act_snip", None)
+        if snip is not None:
+            snip.setText(f"截圖翻譯　{hotkeysmod.describe(hk.get('ocr'))}")
+        for attr, text, key in (("act_explain", "💡 解釋選取文字", "explain"),
+                                ("act_explain_snip", "💡 截圖解釋", "explain_snip")):
+            act = getattr(self, attr, None)
+            if act is not None:
+                act.setText(f"{text}　{hotkeysmod.describe(hk.get(key))}")
         act = getattr(self, "act_select", None)
         if act is not None:
             sel = self.cfg.get("select_to_translate", {}) or {}
@@ -624,6 +927,8 @@ class QTransApp(QObject):
     # ------------------------------------------------------------ 結束
     def quit(self) -> None:
         self.hotkeys.stop()
+        if self._ocr_cancel is not None:
+            self._ocr_cancel.set()
         self.translator.cancel_pending()
         enginesmod.close_http()
         if self.history:

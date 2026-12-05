@@ -16,6 +16,7 @@ pyinstaller --noconfirm --clean ^
   --name QTrans ^
   --windowed ^
   --hidden-import PySide6.QtMultimedia ^
+  --collect-submodules winrt ^
   --exclude-module tkinter ^
   --exclude-module matplotlib ^
   run.py

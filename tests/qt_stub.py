@@ -109,12 +109,14 @@ _CORE = [
     "QObject", "QRunnable", "QThreadPool", "QTimer", "QUrl", "QEvent", "QPoint",
     "QRect", "QSharedMemory", "QSize", "QMargins", "QThread", "QCoreApplication",
     "QAbstractNativeEventFilter", "QByteArray", "QMimeData", "QSettings",
+    "QBuffer", "QIODevice",
 ]
 _GUI = [
     "QAction", "QColor", "QFont", "QIcon", "QPainter", "QPixmap", "QCursor",
     "QGuiApplication", "QKeySequence", "QPalette", "QTextDocument", "QClipboard",
     "QScreen", "QFontMetrics", "QTextCursor", "QTextOption",
     "QBrush", "QStandardItemModel", "QStandardItem", "QPen",
+    "QImage",
 ]
 _WIDGETS = [
     "QApplication", "QWidget", "QMainWindow", "QDialog", "QDialogButtonBox",
@@ -123,7 +125,7 @@ _WIDGETS = [
     "QLineEdit", "QMessageBox", "QPlainTextEdit", "QPushButton", "QTabWidget",
     "QTextEdit", "QToolButton", "QFrame", "QSplitter", "QStatusBar",
     "QListWidget", "QListWidgetItem", "QMenu", "QSystemTrayIcon", "QStyle",
-    "QSizePolicy", "QScrollArea", "QAbstractItemView",
+    "QSizePolicy", "QScrollArea", "QAbstractItemView", "QFileDialog",
 ]
 _MULTIMEDIA = ["QAudioOutput", "QMediaPlayer", "QMediaDevices"]
 

@@ -107,6 +107,11 @@ DEFAULTS: dict = {
         "popup": {"ctrl": True, "alt": False, "shift": False, "key": "Q"},
         "main": {"ctrl": True, "alt": False, "shift": True, "key": "Q"},
         "speak": {"ctrl": True, "alt": False, "shift": False, "key": "E"},
+        # 截圖翻譯：按下後框選螢幕上的範圍，辨識文字再翻譯
+        "ocr": {"ctrl": True, "alt": True, "shift": False, "key": "Q"},
+        # 解釋模式：選取文字後按，或截圖後讓 AI 說明內容
+        "explain": {"ctrl": True, "alt": True, "shift": False, "key": "E"},
+        "explain_snip": {"ctrl": True, "alt": True, "shift": False, "key": "W"},
         "double_ctrl": True,          # 連按兩下 Ctrl 開啟主視窗
         "double_ctrl_interval": 0.45,  # 秒
     },
@@ -133,6 +138,21 @@ DEFAULTS: dict = {
             "model": "gpt-4o-mini",
             "prompt": DEFAULT_LLM_PROMPT,
         },
+        # Claude：effort 控制思考深度。翻譯用 low 就夠快夠準；
+        # 想更省可把模型改成 claude-haiku-5-5。
+        "claude": {
+            "api_key": "",
+            "model": "claude-opus-5-5",
+            "effort": "low",
+            "prompt": DEFAULT_LLM_PROMPT,
+        },
+        # ChatGPT（OpenAI 官方）。GPT-5 系列用 reasoning_effort 控制推理深度。
+        "chatgpt": {
+            "api_key": "",
+            "model": "gpt-5.6-luna",
+            "reasoning_effort": "low",
+            "prompt": DEFAULT_LLM_PROMPT,
+        },
         # 預設留空：公開的 libretranslate.com 實例經常限流或離線，
         # 填了網址卻連不上，比老實標示「未設定」更讓人困惑。
         # 自架或確定可用的公開實例再自己填。
@@ -155,7 +175,21 @@ DEFAULTS: dict = {
 
     # 重試完還是失敗時，自動改用下一個可用的引擎，並在彈窗說明換過了。
     "auto_fallback": True,
-    "fallback_order": ["gemini", "deepl", "google_free", "openai"],
+    "fallback_order": ["gemini", "claude", "chatgpt", "deepl", "google_free", "openai"],
+
+    # 解釋模式：把文字、截圖或照片交給 LLM 說明內容（不是翻譯）。
+    #   engine = "auto"  用目前選的 LLM 引擎；選的是 Google／DeepL 時依備援順序找可用的 LLM
+    #   prompt = ""      留空使用內建提示詞（explain.DEFAULT_EXPLAIN_PROMPT）
+    "explain": {"engine": "auto", "prompt": ""},
+
+    # 截圖／圖片翻譯的文字辨識（OCR）
+    #   engine = "auto"    有 Gemini 金鑰就用 Gemini，失敗或沒金鑰改用 Windows 內建
+    #            "windows" 只用 Windows 內建 OCR（離線、免費）
+    #            "gemini"  只用 Gemini 視覺辨識（照片、手寫效果最好）
+    #            "openai"  只用 OpenAI 相容端點（模型要支援圖片）
+    # windows_lang：Windows OCR 的語言，例如 "en-US"、"zh-Hant-TW"；
+    #               留空 = 依 Windows 顯示語言自動選
+    "ocr": {"engine": "auto", "windows_lang": ""},
 
     # 選取即翻譯：用滑鼠框選文字後自動反應，不必按熱鍵。
     #   mode = "icon"      選好後在旁邊顯示小圖示，點了才翻譯（較不干擾）
@@ -171,6 +205,11 @@ DEFAULTS: dict = {
         "min_drag_px": 12,
         "cooldown_seconds": 0.8,
         "skip_if_target_lang": True,   # 選到的已經是目標語言就不要吵
+        # 但小圖示模式下仍顯示「💡 解釋」（有 AI 引擎時）。中文對話裡框選中文
+        # 若完全沒反應，使用者會以為功能壞了。
+        "offer_explain_for_target": True,
+        # 雙擊選詞、三擊選整段也算選取（不只拖曳）
+        "detect_double_click": True,
         # 放開滑鼠後、送出 Ctrl+C 之前要等多久。瀏覽器、Office、PDF 閱讀器
         # 在放開左鍵的瞬間還沒更新完選取狀態，太快送會什麼都抓不到。
         "pre_delay_ms": 180,
@@ -187,6 +226,8 @@ SECRET_PATHS: list[tuple[str, ...]] = [
     ("engines", "gemini", "api_key"),
     ("engines", "openai", "api_key"),
     ("engines", "libretranslate", "api_key"),
+    ("engines", "claude", "api_key"),
+    ("engines", "chatgpt", "api_key"),
 ]
 
 # 最近一次 load() 的金鑰解密錯誤，形如 [(欄位說明, 錯誤訊息), ...]。
@@ -198,7 +239,13 @@ SECRET_LABELS = {
     ("engines", "gemini", "api_key"): "Gemini API 金鑰",
     ("engines", "openai", "api_key"): "OpenAI 相容端點金鑰",
     ("engines", "libretranslate", "api_key"): "LibreTranslate API 金鑰",
+    ("engines", "claude", "api_key"): "Claude API 金鑰",
+    ("engines", "chatgpt", "api_key"): "ChatGPT（OpenAI）API 金鑰",
 }
+
+# 新版加入的引擎。舊設定檔存的備援順序裡沒有它們，載入時補在最後，
+# 否則填了金鑰也永遠不會被當成備援。
+NEW_ENGINES = ("claude", "chatgpt")
 
 
 def _dig(cfg: dict, path: tuple[str, ...]):
@@ -235,6 +282,11 @@ def load() -> dict:
     except (OSError, ValueError):
         raw = {}
     cfg = _deep_merge(DEFAULTS, raw if isinstance(raw, dict) else {})
+    order = cfg.get("fallback_order")
+    if isinstance(order, list):
+        for eid in NEW_ENGINES:
+            if eid not in order:
+                order.append(eid)
 
     errors: list[tuple[str, str]] = []
     for path in SECRET_PATHS:

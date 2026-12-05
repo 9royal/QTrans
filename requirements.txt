@@ -1,4 +1,15 @@
 PySide6>=6.6
 requests>=2.31
+# Claude 翻譯引擎（官方 SDK；沒填 Claude 金鑰時不會載入）
+anthropic>=2.15
 pyperclip>=1.8.2
 pynput>=1.7.6 ; sys_platform != "win32"
+# 截圖／圖片翻譯的 Windows 內建 OCR（離線）。需要 Python 3.11 以上；
+# 3.10 會略過這幾個套件，截圖翻譯仍可用 Gemini 視覺辨識。
+winrt-runtime>=3.0 ; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Foundation>=3.0 ; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Foundation.Collections>=3.0 ; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Globalization>=3.0 ; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Graphics.Imaging>=3.0 ; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Media.Ocr>=3.0 ; sys_platform == "win32" and python_version >= "3.11"
+winrt-Windows.Storage.Streams>=3.0 ; sys_platform == "win32" and python_version >= "3.11"

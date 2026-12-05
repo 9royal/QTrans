@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QAction, QFont, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
     QSplitter, QStatusBar, QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -15,6 +15,7 @@ from . import brand
 from . import config as cfgmod
 from . import uikit
 from .icons import app_icon
+from .ui_snip import IMAGE_FILTER, is_image_path, load_image_file
 
 
 class MainWindow(QMainWindow):
@@ -22,6 +23,11 @@ class MainWindow(QMainWindow):
     speak_requested = Signal(str, str)                # (text, lang)
     settings_requested = Signal()
     clear_history_requested = Signal()
+    snip_requested = Signal()                         # 截圖翻譯
+    image_requested = Signal(object)                  # QImage：開檔、貼上、拖放的圖片
+    explain_requested = Signal(str, str, str)         # 解釋文字 (text, engine, tgt)
+    explain_snip_requested = Signal()                 # 截圖後解釋
+    explain_image_requested = Signal(object)          # QImage：開檔後解釋
 
     def __init__(self, cfg: dict, history, parent=None):
         super().__init__(parent)
@@ -77,11 +83,34 @@ class MainWindow(QMainWindow):
 
         bar.addStretch(1)
 
+        # 圖片翻譯：截圖、開檔、貼上。拖放圖片到左邊文字框也可以。
+        self.image_btn = QToolButton()
+        self.image_btn.setText("📷 圖片翻譯")
+        self.image_btn.setToolTip("截圖或開啟圖片，辨識裡面的文字再翻譯\n"
+                                  "也可以直接把圖片拖進左邊的文字框，或在文字框按 Ctrl+V 貼上")
+        self.image_btn.setPopupMode(QToolButton.InstantPopup)
+        img_menu = QMenu(self.image_btn)
+        img_menu.addAction("截圖翻譯（框選螢幕範圍）").triggered.connect(self._request_snip)
+        img_menu.addAction("開啟圖片檔…").triggered.connect(self.open_image_file)
+        img_menu.addAction("貼上剪貼簿中的圖片").triggered.connect(self.paste_image)
+        img_menu.addSeparator()
+        img_menu.addAction("💡 截圖解釋（請 AI 說明框選內容）").triggered.connect(
+            self._request_explain_snip)
+        img_menu.addAction("💡 開啟圖片並請 AI 解釋…").triggered.connect(self.open_image_to_explain)
+        self.image_btn.setMenu(img_menu)
+        bar.addWidget(self.image_btn)
+
         self.translate_btn = QPushButton("翻譯")
         self.translate_btn.setDefault(True)
         self.translate_btn.setToolTip("Ctrl+Enter")
         self.translate_btn.clicked.connect(self._do_translate)
         bar.addWidget(self.translate_btn)
+
+        self.explain_btn = QPushButton("💡 解釋")
+        self.explain_btn.setToolTip("不翻譯，請 AI 說明與解釋左邊的內容（Ctrl+Shift+Enter）\n"
+                                    "需要 Gemini、Claude 或 ChatGPT 其中一組金鑰")
+        self.explain_btn.clicked.connect(self._do_explain)
+        bar.addWidget(self.explain_btn)
 
         root.addLayout(bar)
 
@@ -97,8 +126,13 @@ class MainWindow(QMainWindow):
         font.setPointSize(int(self.cfg.get("popup", {}).get("font_size", 13)))
 
         self.source_edit = QPlainTextEdit()
-        self.source_edit.setPlaceholderText("在這裡輸入或貼上要翻譯的文字…（Ctrl+Enter 翻譯）")
+        self.source_edit.setPlaceholderText(
+            "在這裡輸入或貼上要翻譯的文字…（Ctrl+Enter 翻譯）\n\n"
+            "也可以把圖片拖進來，或複製圖片後按 Ctrl+V，會自動辨識文字再翻譯。")
         self.source_edit.setFont(font)
+        # 攔截貼上與拖放：是圖片就走文字辨識，是文字就照舊
+        self.source_edit.installEventFilter(self)
+        self.source_edit.viewport().installEventFilter(self)
         tlay.addWidget(self.source_edit, 1)
 
         row = QHBoxLayout()
@@ -159,6 +193,10 @@ class MainWindow(QMainWindow):
         act.setShortcut(QKeySequence("Ctrl+Return"))
         act.triggered.connect(self._do_translate)
         self.addAction(act)
+        act_explain = QAction(self)
+        act_explain.setShortcut(QKeySequence("Ctrl+Shift+Return"))
+        act_explain.triggered.connect(self._do_explain)
+        self.addAction(act_explain)
 
     def _build_menu(self) -> None:
         menu = self.menuBar()
@@ -168,6 +206,18 @@ class MainWindow(QMainWindow):
         act_settings.setShortcut(QKeySequence("Ctrl+,"))
         act_settings.triggered.connect(self.settings_requested)
         m_file.addAction(act_settings)
+        m_file.addSeparator()
+        act_open_img = QAction("開啟圖片並翻譯(&O)…", self)
+        act_open_img.setShortcut(QKeySequence("Ctrl+O"))
+        act_open_img.triggered.connect(self.open_image_file)
+        m_file.addAction(act_open_img)
+        act_snip = QAction("截圖翻譯(&C)", self)
+        act_snip.triggered.connect(self._request_snip)
+        m_file.addAction(act_snip)
+        act_paste_img = QAction("貼上圖片並翻譯(&V)", self)
+        act_paste_img.setShortcut(QKeySequence("Ctrl+Shift+V"))
+        act_paste_img.triggered.connect(self.paste_image)
+        m_file.addAction(act_paste_img)
         m_file.addSeparator()
         act_hide = QAction("隱藏到系統匣(&H)", self)
         act_hide.setShortcut(QKeySequence("Esc"))
@@ -228,6 +278,7 @@ class MainWindow(QMainWindow):
     def show_result(self, result) -> None:
         self._streaming = False
         self.translate_btn.setEnabled(True)
+        self.explain_btn.setEnabled(True)
         self.result_edit.setPlainText(result.text)
         if getattr(result, "note", ""):
             self.statusBar().showMessage("ℹ " + result.note, 8000)
@@ -242,11 +293,97 @@ class MainWindow(QMainWindow):
             f"{detected} → {cfgmod.lang_label(result.target_lang)}　·　{result.engine}{suffix}")
         self.reload_history()
 
-    def show_error(self, message: str) -> None:
+    def show_error(self, message: str, title: str = "翻譯失敗") -> None:
         self._streaming = False
         self.translate_btn.setEnabled(True)
-        self.result_edit.setPlainText(f"⚠ 翻譯失敗\n\n{message}")
+        self.explain_btn.setEnabled(True)
+        self.result_edit.setPlainText(f"⚠ {title}\n\n{message}")
         self.status_line.setText("")
+
+    def show_recognizing(self) -> None:
+        self._streaming = False
+        self._stream_buf = ""
+        self.source_edit.clear()
+        self.result_edit.setPlainText("📷 正在辨識圖片中的文字…")
+        self.status_line.setText("")
+
+    # ------------------------------------------------------------ 圖片
+    def _request_snip(self) -> None:
+        # 主視窗先藏起來，框選時才看得到後面的內容；辨識完會再跳回來
+        self.hide()
+        self.snip_requested.emit()
+
+    def _request_explain_snip(self) -> None:
+        self.hide()
+        self.explain_snip_requested.emit()
+
+    def open_image_to_explain(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "選擇要請 AI 解釋的圖片", "", IMAGE_FILTER)
+        if not path:
+            return
+        image = load_image_file(path)
+        if image is None:
+            self.show_error(f"無法開啟這個檔案：\n{path}", title="讀取圖片失敗")
+            return
+        self.explain_image_requested.emit(image)
+
+    def open_image_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "選擇要翻譯的圖片", "", IMAGE_FILTER)
+        if path:
+            self._emit_image_path(path)
+
+    def paste_image(self) -> bool:
+        """剪貼簿裡有圖片（或圖片檔）就拿去辨識。回傳有沒有處理。"""
+        mime = QApplication.clipboard().mimeData()
+        return self._take_image_from_mime(mime, prefer_text=False)
+
+    def _emit_image_path(self, path: str) -> None:
+        image = load_image_file(path)
+        if image is None:
+            self.show_error(f"無法開啟這個檔案：\n{path}", title="讀取圖片失敗")
+            return
+        self.image_requested.emit(image)
+
+    @staticmethod
+    def _image_paths(mime) -> list[str]:
+        if mime is None or not mime.hasUrls():
+            return []
+        return [u.toLocalFile() for u in mime.urls()
+                if u.isLocalFile() and is_image_path(u.toLocalFile())]
+
+    def _take_image_from_mime(self, mime, prefer_text: bool) -> bool:
+        """prefer_text：同時有文字和圖片時（從 Word、網頁複製常見），先當文字處理。"""
+        if mime is None:
+            return False
+        if prefer_text and mime.hasText() and mime.text().strip() and not mime.hasUrls():
+            return False
+        paths = self._image_paths(mime)
+        if paths:
+            self._emit_image_path(paths[0])
+            return True
+        if mime.hasImage():
+            image = mime.imageData()
+            if image is not None and not image.isNull():
+                self.image_requested.emit(image)
+                return True
+        return False
+
+    def eventFilter(self, obj, ev) -> bool:
+        etype = ev.type()
+        if etype == QEvent.KeyPress and ev.matches(QKeySequence.Paste):
+            mime = QApplication.clipboard().mimeData()
+            if self._take_image_from_mime(mime, prefer_text=True):
+                return True
+        elif etype in (QEvent.DragEnter, QEvent.DragMove):
+            mime = ev.mimeData()
+            if self._image_paths(mime) or (mime.hasImage() and not mime.hasText()):
+                ev.acceptProposedAction()
+                return True
+        elif etype == QEvent.Drop:
+            if self._take_image_from_mime(ev.mimeData(), prefer_text=True):
+                ev.acceptProposedAction()
+                return True
+        return super().eventFilter(obj, ev)
 
     def reload_history(self) -> None:
         if not self.history:
@@ -270,6 +407,27 @@ class MainWindow(QMainWindow):
             self.src_box.currentData() or "auto",
             self.tgt_box.currentData() or "zh-TW",
         )
+
+    def _do_explain(self) -> None:
+        text = self.source_edit.toPlainText().strip()
+        if not text:
+            return
+        self.explain_requested.emit(
+            text, self.engine_box.currentData() or "",
+            self.tgt_box.currentData() or "zh-TW")
+
+    def show_explaining(self, has_image: bool = False) -> None:
+        self.show_loading()
+        if has_image:
+            self.source_edit.setPlainText("（圖片已交給 AI 解讀）")
+        self.result_edit.setPlainText("💡 解釋中…")
+        self.explain_btn.setEnabled(False)
+
+    def show_explain_result(self, result) -> None:
+        self.show_result(result)
+        self.explain_btn.setEnabled(True)
+        self.result_edit.setMarkdown(result.text)
+        self.status_line.setText(f"💡 說明　·　{result.engine}")
 
     def _swap(self) -> None:
         src, tgt = self.src_box.currentData(), self.tgt_box.currentData()

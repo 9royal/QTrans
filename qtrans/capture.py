@@ -51,6 +51,18 @@ if IS_WINDOWS:
                 return True
         return False
 
+    _user32.GetForegroundWindow.restype = ctypes.c_void_p
+    _user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+
+    def _foreground_class() -> str:
+        try:
+            hwnd = _user32.GetForegroundWindow()
+            buf = ctypes.create_unicode_buffer(256)
+            _user32.GetClassNameW(hwnd, buf, 256)
+            return buf.value or ""
+        except Exception:
+            return ""
+
     def _send_copy() -> None:
         _user32.keybd_event(VK_CONTROL, 0, 0, 0)
         _user32.keybd_event(VK_C, 0, 0, 0)
@@ -79,12 +91,18 @@ else:  # 非 Windows 的開發備援
         def _any_modifier_down() -> bool:
             return False     # 此平台無法查詢，一律視為沒有按著
 
+        def _foreground_class() -> str:
+            return ""
+
     except Exception:  # pragma: no cover - 缺少 pynput 時不致讓程式起不來
         def _release_modifiers() -> None:
             pass
 
         def _any_modifier_down() -> bool:
             return False
+
+        def _foreground_class() -> str:
+            return ""
 
         def _send_copy() -> None:
             raise RuntimeError("此平台缺少可用的按鍵模擬後端（請安裝 pynput）。")
@@ -177,12 +195,24 @@ def get_selection_or_clipboard(timeout: float = 0.7,
     return (backup or "").strip()
 
 
+# 命令列視窗：在這裡送 Ctrl+C 可能是「中斷正在執行的程式」而不是複製。
+# 自動取字（使用者沒按熱鍵）絕對不能冒這個險。
+CONSOLE_CLASSES = frozenset({
+    "ConsoleWindowClass",              # 傳統 cmd / PowerShell 主控台
+    "CASCADIA_HOSTING_WINDOW_CLASS",   # Windows Terminal
+    "mintty",                          # Git Bash
+    "PuTTY", "VirtualConsoleClass",    # PuTTY、ConEmu
+})
+
+
 def get_selection_passively(timeout: float = 0.7, pre_delay: float = 0.18) -> str:
     """自動偵測框選時專用的取字。
 
-    和熱鍵路徑的差別只有兩點，但兩點都攸關「會不會弄壞使用者的東西」：
-    不強制鬆開修飾鍵，以及偵測到使用者在按鍵就放棄。
+    和熱鍵路徑的差別只有三點，但都攸關「會不會弄壞使用者的東西」：
+    不強制鬆開修飾鍵、偵測到使用者在按鍵就放棄，以及在命令列視窗裡不動作。
     """
+    if _foreground_class() in CONSOLE_CLASSES:
+        return ""
     try:
         return get_selection(timeout=timeout, restore=True, pre_delay=pre_delay,
                              release_modifiers=False, abort_if_typing=True)

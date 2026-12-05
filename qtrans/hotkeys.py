@@ -67,6 +67,67 @@ def _to_mods(binding: dict) -> int:
     return mods
 
 
+class ClickTracker:
+    """判斷一次滑鼠操作是不是「選取文字」，不依賴任何平台 API，方便測試。
+
+    兩種選取方式都要認得：
+      * 拖曳：左鍵按下後移動超過 min_drag 像素才放開。
+      * 連點：雙擊選一個詞、三擊選一整段。很多人在聊天視窗
+        （例如 Claude、LINE、Teams 這類 Electron 程式）習慣這樣選字，
+        舊版只認拖曳，所以雙擊選字完全沒反應。
+
+    冷卻時間只擋「兩次獨立的選取靠太近」；三擊是雙擊的延續
+    （選取範圍從一個詞擴大成一段），要讓它通過，最後抓到的才是整段。
+    """
+
+    def __init__(self, min_drag: int = 12, cooldown: float = 0.8,
+                 multi_click: bool = True, multi_click_time: float = 0.5,
+                 multi_click_px: int = 6):
+        self.min_drag = min_drag
+        self.cooldown = cooldown
+        self.multi_click = multi_click
+        self.multi_click_time = multi_click_time
+        self.multi_click_px = multi_click_px
+        self._down: tuple[int, int] | None = None
+        self._last_click: tuple[int, int, float] | None = None
+        self._clicks = 0
+        self._last_fire = -1e9
+
+    def down(self, x: int, y: int) -> None:
+        self._down = (x, y)
+
+    def up(self, x: int, y: int, now: float) -> bool:
+        """放開左鍵。回傳 True 代表這次應該去取選取文字。"""
+        if self._down is None:
+            return False
+        x0, y0 = self._down
+        self._down = None
+        if max(abs(x - x0), abs(y - y0)) >= self.min_drag:
+            self._clicks = 0
+            self._last_click = None
+            return self._fire(now)
+
+        # 單純點一下：看看是不是連點
+        if not self.multi_click:
+            return False
+        last = self._last_click
+        if (last is not None and now - last[2] <= self.multi_click_time
+                and max(abs(x - last[0]), abs(y - last[1])) <= self.multi_click_px):
+            self._clicks += 1
+        else:
+            self._clicks = 1
+        self._last_click = (x, y, now)
+        if self._clicks >= 2:
+            return self._fire(now, continuation=self._clicks > 2)
+        return False
+
+    def _fire(self, now: float, continuation: bool = False) -> bool:
+        if not continuation and now - self._last_fire < self.cooldown:
+            return False
+        self._last_fire = now
+        return True
+
+
 # ---------------------------------------------------------------- Windows
 if IS_WINDOWS:
     from ctypes import wintypes   # 只有 Windows 才有這個模組
@@ -177,11 +238,12 @@ if IS_WINDOWS:
             self._cooldown = 0.8
             self._drag_from: tuple[int, int] | None = None
             self._last_select_fire = 0.0
+            self._clicks = ClickTracker()
 
         # ------------------------------------------------ 對外
         def start(self, bindings: dict, double_ctrl: bool, interval: float,
                   watch_mouse: bool = False, min_drag_px: int = 12,
-                  cooldown: float = 0.8) -> None:
+                  cooldown: float = 0.8, multi_click: bool = True) -> None:
             self.stop()
             self._bindings = bindings or {}
             self._double_ctrl = bool(double_ctrl)
@@ -189,6 +251,12 @@ if IS_WINDOWS:
             self._watch_mouse = bool(watch_mouse)
             self._min_drag = max(4, int(min_drag_px))
             self._cooldown = max(0.0, float(cooldown))
+            try:
+                dbl = max(0.2, _user32.GetDoubleClickTime() / 1000.0)
+            except Exception:
+                dbl = 0.5
+            self._clicks = ClickTracker(self._min_drag, self._cooldown,
+                                        bool(multi_click), dbl)
             self.failed = []
             self.mouse_hook_active = False
             self._ready.clear()
@@ -205,9 +273,9 @@ if IS_WINDOWS:
 
         def reload(self, bindings: dict, double_ctrl: bool, interval: float,
                    watch_mouse: bool = False, min_drag_px: int = 12,
-                   cooldown: float = 0.8) -> None:
+                   cooldown: float = 0.8, multi_click: bool = True) -> None:
             self.start(bindings, double_ctrl, interval, watch_mouse,
-                       min_drag_px, cooldown)
+                       min_drag_px, cooldown, multi_click)
 
         # ------------------------------------------------ 內部
         def _run(self) -> None:
@@ -277,16 +345,10 @@ if IS_WINDOWS:
                 if n_code == HC_ACTION:
                     if w_param == WM_LBUTTONDOWN:
                         ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                        self._drag_from = (ms.pt.x, ms.pt.y)
-                    elif w_param == WM_LBUTTONUP and self._drag_from is not None:
+                        self._clicks.down(ms.pt.x, ms.pt.y)
+                    elif w_param == WM_LBUTTONUP:
                         ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                        x0, y0 = self._drag_from
-                        self._drag_from = None
-                        dist = max(abs(ms.pt.x - x0), abs(ms.pt.y - y0))
-                        now = time.time()
-                        if (dist >= self._min_drag
-                                and now - self._last_select_fire >= self._cooldown):
-                            self._last_select_fire = now
+                        if self._clicks.up(ms.pt.x, ms.pt.y, time.time()):
                             self._fire("mouse_select")
             except Exception:
                 pass
@@ -343,7 +405,7 @@ else:
 
         def start(self, bindings: dict, double_ctrl: bool, interval: float,
                   watch_mouse: bool = False, min_drag_px: int = 12,
-                  cooldown: float = 0.8) -> None:
+                  cooldown: float = 0.8, multi_click: bool = True) -> None:
             self.stop()
             try:
                 from pynput import keyboard

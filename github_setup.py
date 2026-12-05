@@ -309,7 +309,7 @@ def push(mode: str, visibility: str) -> bool:
 
     status = run(["git", "diff", "--cached", "--quiet"], check=False, quiet=True)
     if status.returncode != 0:          # 有東西待提交
-        run(["git", "commit", "-m", "QTrans v1.3"], quiet=True)
+        run(["git", "commit", "-m", "QTrans v1.4"], quiet=True)
         say("  ✓ 已建立提交")
 
     if mode == "gh-login":

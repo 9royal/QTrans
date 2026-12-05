@@ -652,6 +652,263 @@ class OpenAICompatible(_LLMEngine):
 
 
 # --------------------------------------------------------------------------
+# ChatGPT（OpenAI 官方 API）
+# --------------------------------------------------------------------------
+@register
+class ChatGPT(OpenAICompatible):
+    """OpenAI 官方 API，金鑰與模型和「OpenAI 相容端點」分開設定。
+
+    分開的理由：相容端點常常接的是本地模型（Ollama、LM Studio），
+    兩者混在同一組欄位，切換時就得一直改網址和模型。
+
+    GPT-5 系列是推理模型，不接受 temperature（只能是預設值），
+    改用 reasoning_effort 控制要想多久；翻譯不需要深度推理，預設 low。
+    """
+    id = "chatgpt"
+    label = "ChatGPT（OpenAI）"
+    BASE = "https://api.openai.com/v1"
+    DEFAULT_MODEL = "gpt-5.6-luna"
+
+    def unavailable_reason(self) -> str:
+        return "" if (self.opts.get("api_key") or "").strip() else "尚未設定 API 金鑰"
+
+    def _payload(self, text: str, tgt: str, stream: bool) -> dict:
+        payload = {
+            "model": (self.opts.get("model") or self.DEFAULT_MODEL).strip(),
+            "messages": [{"role": "user", "content": self._build_prompt(text, tgt)}],
+        }
+        effort = (self.opts.get("reasoning_effort") or "").strip()
+        if effort:
+            payload["reasoning_effort"] = effort
+        if stream:
+            payload["stream"] = True
+        return payload
+
+    def _headers(self) -> dict:
+        key = (self.opts.get("api_key") or "").strip()
+        if not key:
+            raise EngineError("尚未設定 ChatGPT（OpenAI）API 金鑰。")
+        return {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+
+    def translate(self, text: str, src: str, tgt: str) -> Result:
+        headers = self._headers()
+        payload = self._payload(text, tgt, stream=False)
+        resp = self._request("POST", f"{self.BASE}/chat/completions", headers=headers,
+                             data=json.dumps(payload).encode("utf-8"))
+        self._raise_for_status(resp, "ChatGPT：")
+        try:
+            data = resp.json()
+            out = data["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise EngineError(f"回應格式不符：{(resp.text or '')[:300]}") from exc
+        return Result(text=self._clean(out or ""), engine=f"{self.label} · {payload['model']}",
+                      engine_id=self.id, source_text=text, target_lang=tgt)
+
+    def translate_stream(self, text: str, src: str, tgt: str,
+                         on_token: Callable[[str], None],
+                         cancel: threading.Event | None = None) -> Result:
+        headers = self._headers()
+        payload = self._payload(text, tgt, stream=True)
+        resp = self._open_stream(f"{self.BASE}/chat/completions", headers, payload,
+                                 label="ChatGPT：")
+        parts: list[str] = []
+        for data in self._sse_payloads(resp, cancel):
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError:
+                continue
+            for choice in chunk.get("choices") or []:
+                piece = (choice.get("delta") or {}).get("content") or ""
+                if piece:
+                    parts.append(piece)
+                    on_token(piece)
+        if not parts:
+            raise EngineError("串流沒有回傳任何內容。")
+        return Result(text=self._clean("".join(parts)),
+                      engine=f"{self.label} · {payload['model']}",
+                      engine_id=self.id, source_text=text, target_lang=tgt)
+
+    def list_models(self) -> list[str]:
+        """給設定視窗用：列出這組金鑰能用的 GPT 模型。"""
+        headers = self._headers()
+        try:
+            resp = http().get(f"{self.BASE}/models", headers=headers, timeout=self.timeout)
+        except requests.RequestException as exc:
+            raise EngineError(f"連線失敗：{exc}") from exc
+        if resp.status_code >= 400:
+            raise EngineError(f"HTTP {resp.status_code}：{resp.text[:200]}")
+        names = [m.get("id", "") for m in resp.json().get("data", [])]
+        # 只留文字對話模型，略過語音、圖片、嵌入、審核等
+        skip = ("audio", "realtime", "tts", "transcribe", "image", "embedding",
+                "moderation", "search", "dall-e", "whisper", "codex")
+        return sorted(n for n in names
+                      if n.startswith(("gpt-", "o")) and not any(k in n for k in skip))
+
+
+# --------------------------------------------------------------------------
+# Claude（Anthropic）
+# --------------------------------------------------------------------------
+_claude_clients: dict = {}
+_claude_lock = threading.Lock()
+
+
+def _claude_client(api_key: str, timeout: float, retries: int):
+    """延遲載入 anthropic SDK，並依（金鑰、逾時、重試）重複使用同一個用戶端。
+
+    和 http() 一樣推遲到第一次真的要用才載入：anthropic 套件不小，
+    放在開機時匯入會拖慢常駐工具的啟動。
+    """
+    try:
+        import anthropic
+    except ImportError as exc:
+        raise EngineError(
+            "使用 Claude 需要 anthropic 套件，請在 QTrans 資料夾執行：\n"
+            "pip install -r requirements.txt") from exc
+    key = (api_key, float(timeout), int(retries))
+    with _claude_lock:
+        client = _claude_clients.get(key)
+        if client is None:
+            client = anthropic.Anthropic(api_key=api_key, timeout=float(timeout),
+                                         max_retries=int(retries))
+            _claude_clients.clear()        # 換了金鑰就丟掉舊的，不要累積
+            _claude_clients[key] = client
+    return client
+
+
+def _claude_error(exc: Exception) -> EngineError:
+    """把 anthropic SDK 的例外轉成 EngineError，讓備援與錯誤訊息照舊運作。"""
+    try:
+        import anthropic
+    except ImportError:
+        return EngineError(str(exc))
+    if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return EngineError("Claude：金鑰無效或沒有權限。請檢查 API 金鑰。",
+                           status=getattr(exc, "status_code", 401))
+    if isinstance(exc, anthropic.NotFoundError):
+        return EngineError("Claude：找不到這個模型，請到設定按「列出可用模型」重選。",
+                           status=404)
+    if isinstance(exc, anthropic.RateLimitError):
+        return EngineError("Claude：請求過於頻繁（429），已自動重試仍未成功。",
+                           retryable=True, status=429)
+    if isinstance(exc, anthropic.BadRequestError):
+        return EngineError(f"Claude：請求被拒絕（400）：{getattr(exc, 'message', exc)}",
+                           status=400)
+    if isinstance(exc, anthropic.APIStatusError):
+        code = getattr(exc, "status_code", 0) or 0
+        return EngineError(f"Claude：HTTP {code}：{getattr(exc, 'message', exc)}",
+                           retryable=code >= 500, status=code)
+    if isinstance(exc, anthropic.APIConnectionError):
+        return EngineError(f"Claude：連線失敗：{exc}", retryable=True)
+    return EngineError(f"Claude：{exc}")
+
+
+@register
+class Claude(_LLMEngine):
+    """Anthropic Claude，走官方 anthropic SDK。
+
+    模型預設 claude-opus-5-5。這一代的思考無法關閉，翻譯用不到深度推理，
+    所以 effort 預設 low，速度與費用都壓低；要更快更便宜可在設定改用
+    claude-haiku-5-5。也不送 temperature（新模型已不接受）。
+
+    同時開啟伺服器端的拒答備援（fallbacks: "default"）：少數內容被安全
+    分類器擋下時，API 會在同一個請求裡自動改用其他模型完成，不必重送。
+    """
+    id = "claude"
+    label = "Claude（Anthropic）"
+    DEFAULT_MODEL = "claude-opus-5-5"
+    MAX_TOKENS = 16000
+    FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+    def _client(self):
+        key = (self.opts.get("api_key") or "").strip()
+        if not key:
+            raise EngineError("尚未設定 Claude API 金鑰。")
+        return _claude_client(key, max(float(self.timeout), 30.0), self.retry_attempts)
+
+    def _model(self) -> str:
+        return (self.opts.get("model") or self.DEFAULT_MODEL).strip()
+
+    def _params(self, content) -> dict:
+        params = {
+            "model": self._model(),
+            "max_tokens": self.MAX_TOKENS,
+            "messages": [{"role": "user", "content": content}],
+            "betas": [self.FALLBACK_BETA],
+            "fallbacks": "default",
+        }
+        effort = (self.opts.get("effort") or "").strip()
+        if effort:
+            params["output_config"] = {"effort": effort}
+        return params
+
+    @staticmethod
+    def _check_stop(message) -> None:
+        if getattr(message, "stop_reason", "") == "refusal":
+            details = getattr(message, "stop_details", None)
+            cat = getattr(details, "category", None) if details else None
+            raise EngineError(f"內容被 Claude 拒絕處理（{cat or 'refusal'}）。")
+
+    @staticmethod
+    def _text_of(message) -> str:
+        return "".join(getattr(b, "text", "") for b in (message.content or [])
+                       if getattr(b, "type", "") == "text")
+
+    def _label(self, message) -> str:
+        served = getattr(message, "model", "") or self._model()
+        return f"{self.label} · {served}"
+
+    def complete(self, content, cancel: threading.Event | None = None,
+                 on_token: Callable[[str], None] | None = None):
+        """送出一次請求（一律串流，避免長回應逾時），回傳最終 message。
+
+        on_token 有給就邊收邊吐字。每收到一段都檢查取消旗標，
+        離開 with 區塊時 SDK 會關閉連線，不會繼續燒額度。
+        """
+        cancel = cancel if cancel is not None else self.cancel
+        client = self._client()
+        try:
+            with client.beta.messages.stream(**self._params(content)) as stream:
+                for piece in stream.text_stream:
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    if piece and on_token is not None:
+                        on_token(piece)
+                message = stream.get_final_message()
+        except (Cancelled, EngineError):
+            raise
+        except Exception as exc:
+            raise _claude_error(exc) from exc
+        self._check_stop(message)
+        return message
+
+    def translate(self, text: str, src: str, tgt: str) -> Result:
+        message = self.complete(self._build_prompt(text, tgt))
+        return Result(text=self._clean(self._text_of(message)), engine=self._label(message),
+                      engine_id=self.id, source_text=text, target_lang=tgt)
+
+    def translate_stream(self, text: str, src: str, tgt: str,
+                         on_token: Callable[[str], None],
+                         cancel: threading.Event | None = None) -> Result:
+        message = self.complete(self._build_prompt(text, tgt), cancel, on_token)
+        out = self._clean(self._text_of(message))
+        if not out:
+            raise EngineError("串流沒有回傳任何內容。")
+        return Result(text=out, engine=self._label(message),
+                      engine_id=self.id, source_text=text, target_lang=tgt)
+
+    def list_models(self) -> list[str]:
+        """給設定視窗用：列出這組金鑰能用的 Claude 模型。"""
+        try:
+            return sorted(m.id for m in self._client().models.list())
+        except EngineError:
+            raise
+        except Exception as exc:
+            raise _claude_error(exc) from exc
+
+
+# --------------------------------------------------------------------------
 def build(engine_id: str, cfg: dict, cancel: threading.Event | None = None) -> Engine:
     cls = ENGINES.get(engine_id) or ENGINES["google_free"]
     return cls(cfg, cancel)

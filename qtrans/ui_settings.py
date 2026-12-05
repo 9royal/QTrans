@@ -17,6 +17,8 @@ from . import config as cfgmod
 from . import engines as enginesmod
 from . import hotkeys as hotkeysmod
 from . import keyvault
+from . import explain as explainmod
+from . import ocr as ocrmod
 from . import startup
 from . import uikit
 
@@ -87,6 +89,8 @@ class SettingsDialog(QDialog):
         for page, title in ((self._tab_general(), "一般"),
                             (self._tab_hotkeys(), "熱鍵"),
                             (self._tab_selection(), "選取即翻譯"),
+                            (self._tab_ocr(), "截圖與圖片"),
+                            (self._tab_explain(), "解釋模式"),
                             (self._tab_engines(), "翻譯引擎"),
                             (self._tab_appearance(), "外觀與其他")):
             self.tabs.addTab(_scrollable(page), title)
@@ -204,9 +208,15 @@ class SettingsDialog(QDialog):
         self.hk_popup = HotkeyEditor(hk.get("popup"))
         self.hk_main = HotkeyEditor(hk.get("main"))
         self.hk_speak = HotkeyEditor(hk.get("speak"))
+        self.hk_ocr = HotkeyEditor(hk.get("ocr"))
+        self.hk_explain = HotkeyEditor(hk.get("explain"))
+        self.hk_explain_snip = HotkeyEditor(hk.get("explain_snip"))
         form.addRow("翻譯選取文字（彈出視窗）", self.hk_popup)
         form.addRow("開啟主視窗", self.hk_main)
         form.addRow("朗讀選取文字", self.hk_speak)
+        form.addRow("截圖翻譯（框選螢幕範圍）", self.hk_ocr)
+        form.addRow("💡 解釋選取文字", self.hk_explain)
+        form.addRow("💡 截圖解釋", self.hk_explain_snip)
         lay.addWidget(box)
 
         box2 = QGroupBox("連按兩下 Ctrl")
@@ -280,6 +290,123 @@ class SettingsDialog(QDialog):
         self.order_list.insertItem(new, item)
         self.order_list.setCurrentRow(new)
 
+    def _tab_ocr(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        ocr_cfg = self.cfg.get("ocr", {}) or {}
+        hk = self.cfg.get("hotkeys", {}) or {}
+
+        note = QLabel(
+            f"按 {hotkeysmod.describe(hk.get('ocr'))} 框選螢幕上的任何範圍（圖片、影片字幕、"
+            "不能選取文字的程式、PDF 掃描檔），會先辨識文字再翻譯。\n"
+            "照片或圖片檔：在主視窗按「📷 圖片翻譯」，或直接把圖片拖進主視窗左邊的文字框、"
+            "複製圖片後在文字框按 Ctrl+V。\n\n"
+            "辨識出來的原文會顯示在譯文上方；辨識有錯字時，到主視窗修正原文再按翻譯即可。"
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(mid);")
+        lay.addWidget(note)
+
+        box = QGroupBox("文字辨識方式")
+        form = QFormLayout(box)
+
+        self.ocr_engine = QComboBox()
+        for eid in ("auto", "windows", "gemini", "claude", "chatgpt", "openai"):
+            self.ocr_engine.addItem(ocrmod.ENGINE_LABELS[eid], eid)
+        idx = self.ocr_engine.findData(ocr_cfg.get("engine", "auto"))
+        self.ocr_engine.setCurrentIndex(max(0, idx))
+        form.addRow("辨識引擎", self.ocr_engine)
+
+        self.ocr_lang = QComboBox()
+        self.ocr_lang.addItem("自動（依 Windows 顯示語言）", "")
+        for tag, name in ocrmod.windows_languages():
+            self.ocr_lang.addItem(f"{name}（{tag}）", tag)
+        current = ocr_cfg.get("windows_lang", "") or ""
+        idx = self.ocr_lang.findData(current)
+        if idx < 0 and current:
+            self.ocr_lang.addItem(f"{current}（未安裝）", current)
+            idx = self.ocr_lang.count() - 1
+        self.ocr_lang.setCurrentIndex(max(0, idx))
+        form.addRow("Windows OCR 語言", self.ocr_lang)
+
+        reason = ocrmod.windows_unavailable_reason()
+        status = QLabel("✓ Windows 內建 OCR 可以使用。" if not reason
+                        else f"✗ Windows 內建 OCR 目前無法使用：{reason}")
+        status.setWordWrap(True)
+        status.setStyleSheet("color: palette(mid);")
+        form.addRow("", status)
+        lay.addWidget(box)
+
+        tips = QLabel(
+            "怎麼選：\n"
+            "・Windows 內建：離線、免費、速度快，適合螢幕上的清楚文字。"
+            "一次只用一種語言的辨識元件（中文元件通常也認得英文，英文元件則認不出中文），"
+            "照片、手寫、直書效果普通。\n"
+            "・Gemini 視覺：照片、斜拍、手寫、多欄排版、直書都很準，"
+            "但要連網，每次截圖會多用一次 API 額度。\n"
+            "・Windows 沒有中文 OCR 元件時：設定 → 時間與語言 → 語言與地區 → "
+            "中文（台灣）→ 語言選項 → 安裝「光學字元辨識」。"
+        )
+        tips.setWordWrap(True)
+        tips.setStyleSheet("color: palette(mid);")
+        lay.addWidget(tips)
+
+        lay.addStretch(1)
+        return page
+
+    def _tab_explain(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        ex = self.cfg.get("explain", {}) or {}
+        hk = self.cfg.get("hotkeys", {}) or {}
+
+        note = QLabel(
+            "不翻譯，而是請 AI 說明與解釋內容：重點是什麼、專有名詞的意思、"
+            "圖表在表達什麼、哪裡可能有錯。\n\n"
+            f"・選取文字後按 {hotkeysmod.describe(hk.get('explain'))}\n"
+            f"・按 {hotkeysmod.describe(hk.get('explain_snip'))} 框選螢幕範圍"
+            "（圖片會直接交給 AI 看，連圖表、圖示一起解釋）\n"
+            "・主視窗按「💡 解釋」（Ctrl+Shift+Enter），或「📷 圖片翻譯」選單裡的"
+            "「開啟圖片並請 AI 解釋」\n\n"
+            "需要 Gemini、Claude、ChatGPT 其中一組金鑰（或 OpenAI 相容端點）。"
+            "說明會用「目標語言」回答。"
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(mid);")
+        lay.addWidget(note)
+
+        box = QGroupBox("解釋用的引擎")
+        form = QFormLayout(box)
+        self.explain_engine = QComboBox()
+        self.explain_engine.addItem("自動（用目前選的 AI 引擎，不是 AI 引擎時依備援順序挑）", "auto")
+        for eid in explainmod.LLM_IDS:
+            cls = enginesmod.ENGINES.get(eid)
+            if cls is not None:
+                self.explain_engine.addItem(cls.label, eid)
+        self.explain_engine.setCurrentIndex(
+            max(0, self.explain_engine.findData(ex.get("engine", "auto"))))
+        form.addRow("引擎", self.explain_engine)
+        lay.addWidget(box)
+
+        box = QGroupBox("解釋提示詞")
+        blay = QVBoxLayout(box)
+        hint = QLabel("可用變數：{text} 代表內容、{target_name} 代表回答用的語言。"
+                      "例如可以加上「對象是國中生」或「著重在科學概念的迷思」。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: palette(mid);")
+        blay.addWidget(hint)
+        self.explain_prompt = QPlainTextEdit(ex.get("prompt") or explainmod.DEFAULT_EXPLAIN_PROMPT)
+        self.explain_prompt.setMinimumHeight(160)
+        blay.addWidget(self.explain_prompt)
+        reset = QPushButton("還原預設提示詞")
+        reset.clicked.connect(
+            lambda: self.explain_prompt.setPlainText(explainmod.DEFAULT_EXPLAIN_PROMPT))
+        blay.addWidget(reset, 0, Qt.AlignLeft)
+        lay.addWidget(box)
+
+        lay.addStretch(1)
+        return page
+
     def _tab_selection(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -330,6 +457,17 @@ class SettingsDialog(QDialog):
         self.sel_skip_target.setChecked(bool(sel.get("skip_if_target_lang", True)))
         self.sel_skip_target.setToolTip("目標語言設繁中時，框選中文不會跳出來吵。")
         form.addRow("", self.sel_skip_target)
+
+        self.sel_explain_target = QCheckBox("目標語言的文字仍顯示「💡 解釋」按鈕")
+        self.sel_explain_target.setChecked(bool(sel.get("offer_explain_for_target", True)))
+        self.sel_explain_target.setToolTip(
+            "例如在中文對話裡框選中文：不翻譯，但可以請 AI 解釋。需要設定 AI 引擎。")
+        form.addRow("", self.sel_explain_target)
+
+        self.sel_double_click = QCheckBox("雙擊選詞、三擊選整段也會反應")
+        self.sel_double_click.setChecked(bool(sel.get("detect_double_click", True)))
+        self.sel_double_click.setToolTip("關閉後只有「拖曳框選」才會反應。")
+        form.addRow("", self.sel_double_click)
 
         self.sel_min_chars = QSpinBox()
         self.sel_min_chars.setRange(1, 50)
@@ -429,6 +567,47 @@ class SettingsDialog(QDialog):
         form.addRow("模型", model_row)
         lay.addWidget(box)
 
+        # Claude
+        box = QGroupBox("Claude（Anthropic，語意翻譯）")
+        form = QFormLayout(box)
+        cl = eng.get("claude", {})
+        self.claude_key = QLineEdit(cl.get("api_key", ""))
+        self.claude_key.setEchoMode(QLineEdit.Password)
+        self.claude_key.setPlaceholderText("到 platform.claude.com 申請的 API 金鑰")
+        form.addRow("API 金鑰", self.claude_key)
+        self.claude_model = QLineEdit(cl.get("model", "claude-opus-5-5"))
+        form.addRow("模型", self._model_row(self.claude_model, self._list_claude_models))
+        self.claude_effort = QComboBox()
+        for value, text in (("low", "low（快，翻譯建議）"), ("medium", "medium"),
+                            ("high", "high（解釋難懂內容時較周到）")):
+            self.claude_effort.addItem(text, value)
+        self.claude_effort.setCurrentIndex(max(0, self.claude_effort.findData(cl.get("effort", "low"))))
+        form.addRow("思考深度", self.claude_effort)
+        tip = QLabel("預設 claude-opus-5-5。想更快更省，可改成 claude-haiku-5-5。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: palette(mid);")
+        form.addRow("", tip)
+        lay.addWidget(box)
+
+        # ChatGPT
+        box = QGroupBox("ChatGPT（OpenAI 官方 API）")
+        form = QFormLayout(box)
+        cg = eng.get("chatgpt", {})
+        self.chatgpt_key = QLineEdit(cg.get("api_key", ""))
+        self.chatgpt_key.setEchoMode(QLineEdit.Password)
+        self.chatgpt_key.setPlaceholderText("到 platform.openai.com 申請的 API 金鑰")
+        form.addRow("API 金鑰", self.chatgpt_key)
+        self.chatgpt_model = QLineEdit(cg.get("model", "gpt-5.6-luna"))
+        form.addRow("模型", self._model_row(self.chatgpt_model, self._list_chatgpt_models))
+        self.chatgpt_effort = QComboBox()
+        for value, text in (("", "不指定（用模型預設）"), ("none", "none（最快）"),
+                            ("low", "low（翻譯建議）"), ("medium", "medium"), ("high", "high")):
+            self.chatgpt_effort.addItem(text, value)
+        self.chatgpt_effort.setCurrentIndex(
+            max(0, self.chatgpt_effort.findData(cg.get("reasoning_effort", "low"))))
+        form.addRow("推理深度", self.chatgpt_effort)
+        lay.addWidget(box)
+
         # OpenAI 相容
         box = QGroupBox("OpenAI 相容端點（官方 API、OpenRouter、Ollama、LM Studio…）")
         form = QFormLayout(box)
@@ -456,7 +635,7 @@ class SettingsDialog(QDialog):
         lay.addWidget(box)
 
         # 提示詞
-        box = QGroupBox("LLM 翻譯提示詞（Gemini / OpenAI 相容端點共用）")
+        box = QGroupBox("LLM 翻譯提示詞（Gemini / Claude / ChatGPT / OpenAI 相容端點共用）")
         blay = QVBoxLayout(box)
         hint = QLabel("可用變數：{text} 代表原文、{target_name} 代表目標語言名稱。")
         hint.setStyleSheet("color: palette(mid);")
@@ -542,6 +721,45 @@ class SettingsDialog(QDialog):
         return page
 
     # ------------------------------------------------------------ 動作
+    @staticmethod
+    def _model_row(edit: QLineEdit, on_list) -> QWidget:
+        row = QWidget()
+        rlay = QHBoxLayout(row)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.addWidget(edit, 1)
+        btn = QPushButton("列出可用模型")
+        btn.clicked.connect(on_list)
+        rlay.addWidget(btn)
+        return row
+
+    def _pick_model(self, engine_cls, engine_id: str, key: str, edit: QLineEdit) -> None:
+        probe = copy.deepcopy(self.cfg)
+        probe.setdefault("engines", {}).setdefault(engine_id, {})["api_key"] = key
+        QGuiApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            names = engine_cls(probe).list_models()
+        except Exception as exc:
+            QGuiApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "無法取得模型清單", str(exc))
+            return
+        QGuiApplication.restoreOverrideCursor()
+        if not names:
+            QMessageBox.information(self, "模型清單", "這組金鑰目前沒有可用的模型。")
+            return
+        current = edit.text().strip()
+        pre = names.index(current) if current in names else 0
+        choice, ok = QInputDialog.getItem(self, "選擇模型", "可用模型：", names, pre, False)
+        if ok and choice:
+            edit.setText(choice)
+
+    def _list_claude_models(self) -> None:
+        self._pick_model(enginesmod.Claude, "claude", self.claude_key.text().strip(),
+                         self.claude_model)
+
+    def _list_chatgpt_models(self) -> None:
+        self._pick_model(enginesmod.ChatGPT, "chatgpt", self.chatgpt_key.text().strip(),
+                         self.chatgpt_model)
+
     def _list_gemini_models(self) -> None:
         probe = copy.deepcopy(self.cfg)
         probe.setdefault("engines", {}).setdefault("gemini", {})["api_key"] = self.gemini_key.text().strip()
@@ -591,14 +809,31 @@ class SettingsDialog(QDialog):
             "min_drag_px": self.sel_min_drag.value(),
             "cooldown_seconds": self.sel_cooldown.value(),
             "skip_if_target_lang": self.sel_skip_target.isChecked(),
+            "offer_explain_for_target": self.sel_explain_target.isChecked(),
+            "detect_double_click": self.sel_double_click.isChecked(),
             "pre_delay_ms": self.sel_pre_delay.value(),
             "debug": self.sel_debug.isChecked(),
+        }
+
+        prompt_text = self.explain_prompt.toPlainText().strip()
+        cfg["explain"] = {
+            "engine": self.explain_engine.currentData() or "auto",
+            # 和預設相同就存空字串，日後內建提示詞改進時才會自動套用
+            "prompt": "" if prompt_text == explainmod.DEFAULT_EXPLAIN_PROMPT.strip() else prompt_text,
+        }
+
+        cfg["ocr"] = {
+            "engine": self.ocr_engine.currentData() or "auto",
+            "windows_lang": self.ocr_lang.currentData() or "",
         }
 
         cfg["hotkeys"] = {
             "popup": self.hk_popup.value(),
             "main": self.hk_main.value(),
             "speak": self.hk_speak.value(),
+            "ocr": self.hk_ocr.value(),
+            "explain": self.hk_explain.value(),
+            "explain_snip": self.hk_explain_snip.value(),
             "double_ctrl": self.double_ctrl.isChecked(),
             "double_ctrl_interval": self.double_interval.value(),
         }
@@ -609,6 +844,18 @@ class SettingsDialog(QDialog):
             "gemini": {
                 "api_key": self.gemini_key.text().strip(),
                 "model": self.gemini_model.text().strip() or "gemini-3.8-flash",
+                "prompt": prompt,
+            },
+            "claude": {
+                "api_key": self.claude_key.text().strip(),
+                "model": self.claude_model.text().strip() or "claude-opus-5-5",
+                "effort": self.claude_effort.currentData() or "low",
+                "prompt": prompt,
+            },
+            "chatgpt": {
+                "api_key": self.chatgpt_key.text().strip(),
+                "model": self.chatgpt_model.text().strip() or "gpt-5.6-luna",
+                "reasoning_effort": self.chatgpt_effort.currentData() or "",
                 "prompt": prompt,
             },
             "openai": {

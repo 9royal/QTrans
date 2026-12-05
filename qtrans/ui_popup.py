@@ -4,7 +4,7 @@ from __future__ import annotations
 import webbrowser
 from urllib.parse import quote
 
-from PySide6.QtCore import Qt, QEvent, QPoint, QTimer, Signal
+from PySide6.QtCore import Qt, QEvent, QMimeData, QPoint, QTimer, Signal
 from PySide6.QtGui import QCursor, QFont, QGuiApplication, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -23,39 +23,70 @@ class SelectionBadge(QWidget):
     遠多於想翻譯的次數。
     """
 
-    clicked = Signal()
+    clicked = Signal()            # 翻譯
+    explain_clicked = Signal()    # 請 AI 解釋
+
+    SIZE = 30
+    GAP = 4
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint
                          | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
         # 絕對不能搶焦點，否則會把使用者剛選好的文字取消掉
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setFixedSize(30, 30)
 
-        lay = QVBoxLayout(self)
+        lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.button = QToolButton()
-        self.button.setObjectName("badgeButton")
-        self.button.setText("譯")
-        self.button.setCursor(Qt.PointingHandCursor)
-        self.button.setToolTip("翻譯選取的文字")
-        self.button.setFocusPolicy(Qt.NoFocus)
-        self.button.clicked.connect(self._on_click)
+        lay.setSpacing(self.GAP)
+        self.button = self._make("badgeButton", "譯", "翻譯選取的文字", self._on_click)
+        self.explain_button = self._make("badgeExplain", "💡", "請 AI 解釋選取的文字",
+                                         self._on_explain)
         lay.addWidget(self.button)
+        lay.addWidget(self.explain_button)
+        self._layout(True, True)
 
         self.setStyleSheet("""
-        QToolButton#badgeButton {
-            background: #2563eb; color: white; border: none;
+        QToolButton#badgeButton, QToolButton#badgeExplain {
+            color: white; border: none;
             border-radius: 8px; font-size: 13pt; font-weight: bold;
         }
+        QToolButton#badgeButton { background: #2563eb; }
         QToolButton#badgeButton:hover { background: #1d4ed8; }
+        QToolButton#badgeExplain { background: #d97706; }
+        QToolButton#badgeExplain:hover { background: #b45309; }
         """)
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
 
-    def pop_at_cursor(self, lifetime_ms: int = 3000) -> None:
+    def _make(self, name: str, text: str, tip: str, slot) -> QToolButton:
+        btn = QToolButton()
+        btn.setObjectName(name)
+        btn.setText(text)
+        btn.setToolTip(tip)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setFixedSize(self.SIZE, self.SIZE)
+        btn.clicked.connect(slot)
+        return btn
+
+    def _layout(self, translate: bool, explain: bool) -> None:
+        self.button.setVisible(translate)
+        self.explain_button.setVisible(explain)
+        count = int(translate) + int(explain)
+        self.setFixedSize(self.SIZE * count + self.GAP * max(0, count - 1), self.SIZE)
+
+    def pop_at_cursor(self, lifetime_ms: int = 3000, translate: bool = True,
+                      explain: bool = True) -> None:
+        """translate／explain：要顯示哪幾顆。
+
+        選到的已經是目標語言（例如中文介面裡框選中文）時，翻譯沒有意義，
+        只給「解釋」；沒有設定任何 AI 引擎時，只給「翻譯」。
+        """
+        if not (translate or explain):
+            return
+        self._layout(translate, explain)
         pos = QCursor.pos()
         screen = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
         geo = screen.availableGeometry()
@@ -71,6 +102,11 @@ class SelectionBadge(QWidget):
         self.hide()
         self.clicked.emit()
 
+    def _on_explain(self) -> None:
+        self._timer.stop()
+        self.hide()
+        self.explain_clicked.emit()
+
 
 class PopupWindow(QWidget):
     """無邊框、永遠置頂、失去焦點自動收起的小視窗。"""
@@ -78,6 +114,7 @@ class PopupWindow(QWidget):
     retranslate_requested = Signal(str, str)   # (engine_id, target_lang)
     speak_requested = Signal(bool)             # True=朗讀原文，False=朗讀譯文
     open_main_requested = Signal(str, str)     # (原文, 譯文)
+    mode_switch_requested = Signal(str)        # 「explain」或「translate」：同一段內容改用另一種模式
 
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint
@@ -89,8 +126,11 @@ class PopupWindow(QWidget):
         self._streaming = False
         self._stream_buf = ""
         self._last_height = -1
+        self._ocr_label = ""      # 這段原文是從圖片辨識來的時候，記下辨識方式
+        self._mode = "translate"  # "translate" 或 "explain"
         self.setAttribute(Qt.WA_ShowWithoutActivating, False)
         self._build_ui()
+        self._refresh_mode_btn()
         self._apply_style()
 
     # ------------------------------------------------------------ 介面
@@ -124,6 +164,13 @@ class PopupWindow(QWidget):
         self.lang_box.currentIndexChanged.connect(self._on_lang_changed)
         top.addWidget(self.lang_box, 1)
 
+        # 翻譯 ↔ 解釋：同一段原文一鍵切換，不必重新選字
+        self.mode_btn = QToolButton()
+        self.mode_btn.setFocusPolicy(Qt.NoFocus)
+        self.mode_btn.setCursor(Qt.PointingHandCursor)
+        self.mode_btn.clicked.connect(self._on_mode_btn)
+        top.addWidget(self.mode_btn)
+
         self.pin_btn = QToolButton()
         self.pin_btn.setText("📌")
         self.pin_btn.setCheckable(True)
@@ -144,7 +191,11 @@ class PopupWindow(QWidget):
         self.source_label = QLabel()
         self.source_label.setObjectName("sourceLabel")
         self.source_label.setWordWrap(True)
-        self.source_label.setMaximumHeight(52)
+        self.source_label.setMaximumHeight(80)
+        # 原文可以直接用滑鼠選取、Ctrl+C 複製（截圖辨識出的文字常需要拿去別處用）。
+        # 太長的原文畫面上會截斷，要完整的請按下方「複製原文」。
+        self.source_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.source_label.setCursor(Qt.IBeamCursor)
         root.addWidget(self.source_label)
 
         # --- 譯文
@@ -189,6 +240,7 @@ class PopupWindow(QWidget):
 
         for text, tip, slot in (
             ("複製", "複製譯文", self._copy_result),
+            ("複製原文", "複製完整原文（含截圖辨識出的文字）", self._copy_source),
             ("原音", "朗讀原文", lambda: self.speak_requested.emit(True)),
             ("譯音", "朗讀譯文", lambda: self.speak_requested.emit(False)),
             ("搜尋", "用瀏覽器搜尋原文", self._web_search),
@@ -324,17 +376,69 @@ class PopupWindow(QWidget):
         return self._result_text or self._stream_buf
 
     # ------------------------------------------------------------ 顯示內容
+    def show_recognizing(self) -> None:
+        """截圖後、文字辨識完成前的狀態。"""
+        self._source_text = ""
+        self._result_text = ""
+        self._ocr_label = ""
+        self._streaming = False
+        self._stream_buf = ""
+        self.source_label.setText("📷 正在辨識圖片中的文字…")
+        self.source_label.show()
+        self.result_edit.setPlainText("辨識中…")
+        self.extra_label.hide()
+        self.note_label.hide()
+        self.status_label.setText("")
+        self._resize_to_content()
+
+    def set_mode(self, mode: str) -> None:
+        """切換「翻譯」或「解釋」模式；換引擎、換語言時會照目前模式重跑。"""
+        self._mode = "explain" if mode == "explain" else "translate"
+        self._refresh_mode_btn()
+
+    def _refresh_mode_btn(self) -> None:
+        btn = getattr(self, "mode_btn", None)
+        if btn is None:
+            return
+        if self._mode == "explain":
+            btn.setText("譯 翻譯")
+            btn.setToolTip("改成翻譯這段內容")
+        else:
+            btn.setText("💡 解釋")
+            btn.setToolTip("不翻譯，請 AI 說明與解釋這段內容")
+
+    def _on_mode_btn(self) -> None:
+        self.mode_switch_requested.emit("translate" if self._mode == "explain" else "explain")
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def show_explaining_image(self) -> None:
+        """截圖解釋：圖片直接交給模型看，沒有文字原文可顯示。"""
+        self.show_loading("")
+        self.source_label.setText("📷 截圖已交給 AI 解讀（含圖表與圖示）")
+        self.source_label.show()
+        self._resize_to_content()
+
+    def set_ocr_note(self, label: str) -> None:
+        """標示原文來自圖片辨識，辨識錯字時使用者才知道問題在哪一段。"""
+        self._ocr_label = label
+        self.status_label.setText(label)
+
     def show_loading(self, source_text: str) -> None:
+        if source_text != self._source_text:
+            self._ocr_label = ""      # 換了一段新文字，舊的圖片標記不適用
         self._source_text = source_text
         self._result_text = ""
         self._streaming = False
         self._stream_buf = ""
         if self.cfg.get("popup", {}).get("show_source", True):
-            self.source_label.setText(self._elide(source_text, 180))
+            self.source_label.setText(self._elide(source_text, 300))
             self.source_label.show()
         else:
             self.source_label.hide()
-        self.result_edit.setPlainText("翻譯中…")
+        self.result_edit.setPlainText("解釋中…" if self._mode == "explain" else "翻譯中…")
         self.extra_label.hide()
         self.note_label.hide()
         self.status_label.setText("")
@@ -363,7 +467,11 @@ class PopupWindow(QWidget):
         self._streaming = False
         self._result_text = result.text
         # 串流時畫面上已有逐字內容，這裡用清理過的最終版覆蓋（通常完全相同，不會閃動）
-        self.result_edit.setPlainText(result.text)
+        if self._mode == "explain":
+            # 說明是 Markdown 條列，渲染出來比滿畫面的 ** 和 - 好讀
+            self.result_edit.setMarkdown(result.text)
+        else:
+            self.result_edit.setPlainText(result.text)
 
         extras = []
         if result.transliteration:
@@ -386,17 +494,24 @@ class PopupWindow(QWidget):
             self.mark_engine(result.engine_id)
 
         detected = cfgmod.lang_label(result.detected_lang) if result.detected_lang else "—"
-        self.status_label.setText(f"{detected} → {cfgmod.lang_label(result.target_lang)}　·　{result.engine}")
+        if self._mode == "explain":
+            status = f"💡 說明　·　{result.engine}"
+        else:
+            status = f"{detected} → {cfgmod.lang_label(result.target_lang)}　·　{result.engine}"
+        if self._ocr_label:
+            status += f"\n{self._ocr_label}"
+        self.status_label.setText(status)
         self._resize_to_content()
 
         if self.cfg.get("popup", {}).get("copy_result_automatically"):
             self._copy_result(silent=True)
 
-    def show_error(self, message: str) -> None:
+    def show_error(self, message: str, title: str = "翻譯失敗") -> None:
         self._streaming = False
-        self.result_edit.setPlainText(f"⚠ 翻譯失敗\n\n{message}")
+        self.result_edit.setPlainText(f"⚠ {title}\n\n{message}")
         self.extra_label.hide()
-        self.status_label.setText("可在上方切換其他引擎重試")
+        self.status_label.setText("可到「設定 → 截圖與圖片」更換辨識方式"
+                                  if title == "文字辨識失敗" else "可在上方切換其他引擎重試")
         self._resize_to_content()
 
     @staticmethod
@@ -484,11 +599,26 @@ class PopupWindow(QWidget):
             self.retranslate_requested.emit(self.current_engine(), self.current_target())
 
     def _copy_result(self, silent: bool = False) -> None:
-        if not self._result_text:
+        text = self._result_text or self._stream_buf
+        if not text:
             return
-        QApplication.clipboard().setText(self._result_text)
+        if self._mode == "explain" and self._result_text:
+            # 說明是 Markdown：貼到 Word／Google 文件時保留粗體與條列，
+            # 貼到純文字的地方則是原本的 Markdown。
+            mime = QMimeData()
+            mime.setHtml(self.result_edit.toHtml())
+            mime.setText(text)
+            QApplication.clipboard().setMimeData(mime)
+        else:
+            QApplication.clipboard().setText(text)
         if not silent:
-            self.status_label.setText("已複製譯文")
+            self.status_label.setText("已複製" + ("說明" if self._mode == "explain" else "譯文"))
+
+    def _copy_source(self) -> None:
+        if not self._source_text:
+            return
+        QApplication.clipboard().setText(self._source_text)
+        self.status_label.setText("已複製原文")
 
     def _web_search(self) -> None:
         if not self._source_text:

@@ -111,7 +111,7 @@ class FakeSession:
 # ---------------------------------------------------------------- 1. 匯入
 MODULES = ["keyvault", "config", "engines", "capture", "history", "tts", "icons",
            "worker", "ui_popup", "ui_main", "startup", "ui_settings",
-           "hotkeys", "app"]
+           "hotkeys", "app", "ocr", "ui_snip", "explain"]
 for _m in MODULES:
     check(f"匯入 qtrans.{_m}", lambda m=_m: __import__(f"qtrans.{m}", fromlist=["x"]))
 
@@ -122,7 +122,7 @@ if FAIL:
     sys.exit(1)
 
 from qtrans import config as cfgmod
-from qtrans import engines, hotkeys, keyvault, tts
+from qtrans import capture, engines, hotkeys, keyvault, tts
 from qtrans import app as appmod
 from qtrans.history import History
 
@@ -546,9 +546,11 @@ def t_libre_parse():
 def t_listing():
     rows = engines.listing(BASE_CFG)
     reasons = dict((r[0], r[2]) for r in rows)
-    assert set(reasons) == {"google_free", "deepl", "libretranslate", "gemini", "openai"}
+    assert set(reasons) == {"google_free", "deepl", "libretranslate", "gemini", "openai",
+                            "claude", "chatgpt"}
     assert reasons["google_free"] == "", "Google 免金鑰應永遠可用"
     assert reasons["deepl"] and reasons["gemini"], "沒金鑰的引擎應標示原因"
+    assert reasons["claude"] and reasons["chatgpt"], "沒金鑰的引擎應標示原因"
     assert reasons["openai"] == "", "OpenAI 相容端點有預設網址就算可用"
     assert reasons["libretranslate"], "LibreTranslate 預設無網址，應標示未設定"
 
@@ -1204,13 +1206,15 @@ class _SelApp:
         def __init__(self, outer):
             self.outer = outer
 
-        def pop_at_cursor(self, lifetime_ms=3000):
+        def pop_at_cursor(self, lifetime_ms=3000, translate=True, explain=True):
             self.outer.badged.append(self.outer._badge_text)
+            self.outer.badge_buttons.append((translate, explain))
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.translated = []
         self.badged = []
+        self.badge_buttons = []
         self.spoken = []
         self.debug_lines = []
         self._badge_text = ""
@@ -1262,6 +1266,78 @@ def t_sel_skips_target_language():
     assert not app.badged and not app.translated
 
 
+def t_sel_target_language_offers_explain():
+    """有 AI 引擎時，框選中文改成只給「💡 解釋」，不再完全沒反應。"""
+    cfg = _sel_cfg()
+    cfg["engines"]["claude"]["api_key"] = "k"
+    app = _SelApp(cfg)
+    app._handle_mouse_selection("這是一段中文")
+    assert app.badged == ["這是一段中文"], app.badged
+    assert app.badge_buttons == [(False, True)], app.badge_buttons
+    # 外文：翻譯和解釋都給
+    app._handle_mouse_selection("Hello world")
+    assert app.badge_buttons[-1] == (True, True)
+
+
+def t_sel_target_language_explain_can_be_disabled():
+    cfg = _sel_cfg(offer_explain_for_target=False)
+    cfg["engines"]["claude"]["api_key"] = "k"
+    app = _SelApp(cfg)
+    app._handle_mouse_selection("這是一段中文")
+    assert not app.badged
+
+
+def t_sel_groq_compatible_endpoint_can_explain():
+    """OpenAI 相容端點（例如 Groq）有填網址和金鑰，就可以解釋文字。"""
+    cfg = _sel_cfg()
+    cfg["engines"]["openai"].update(base_url="https://api.groq.com/openai/v1",
+                                    api_key="k", model="openai/gpt-oss-120b")
+    app = _SelApp(cfg)
+    app._handle_mouse_selection("這是一段中文")
+    assert app.badge_buttons == [(False, True)]
+
+
+def t_sel_no_explain_button_without_ai():
+    app = _SelApp(_sel_cfg())
+    app._handle_mouse_selection("Hello world")
+    assert app.badge_buttons == [(True, False)], "沒有 AI 引擎時不該出現解釋按鈕"
+
+
+def t_click_tracker_drag_and_double_click():
+    ct = hotkeys.ClickTracker(min_drag=12, cooldown=0.8, multi_click_time=0.5)
+    ct.down(0, 0)
+    assert ct.up(50, 0, 10.0), "拖曳應該觸發"
+    ct.down(100, 100)
+    assert not ct.up(100, 100, 12.0), "單擊不觸發"
+    ct.down(101, 100)
+    assert ct.up(101, 100, 12.2), "雙擊應該觸發"
+    ct.down(101, 100)
+    assert ct.up(101, 100, 12.4), "三擊（擴大成整段）要再觸發一次，不受冷卻限制"
+    # 兩次點擊離太遠或太慢：不是雙擊
+    ct.down(300, 300); ct.up(300, 300, 20.0)
+    ct.down(300, 300)
+    assert not ct.up(300, 300, 21.0)
+    ct.down(400, 400); ct.up(400, 400, 30.0)
+    ct.down(450, 400)
+    assert not ct.up(450, 400, 30.1)
+
+
+def t_click_tracker_double_click_can_be_disabled():
+    ct = hotkeys.ClickTracker(multi_click=False)
+    ct.down(0, 0); ct.up(0, 0, 1.0)
+    ct.down(0, 0)
+    assert not ct.up(0, 0, 1.1)
+
+
+def t_passive_capture_skips_console(monkey=None):
+    old = capture._foreground_class
+    capture._foreground_class = lambda: "CASCADIA_HOSTING_WINDOW_CLASS"
+    try:
+        assert capture.get_selection_passively() == ""
+    finally:
+        capture._foreground_class = old
+
+
 def t_sel_skips_too_short_and_long():
     app = _SelApp(_sel_cfg())
     app._handle_mouse_selection("a")
@@ -1281,6 +1357,13 @@ run([("選取：關閉時無反應", t_sel_disabled_does_nothing),
      ("選取：顯示圖示", t_sel_shows_badge),
      ("選取：直接翻譯模式", t_sel_translate_mode),
      ("選取：略過目標語言", t_sel_skips_target_language),
+     ("選取：中文改給解釋按鈕", t_sel_target_language_offers_explain),
+     ("選取：中文解釋按鈕可關閉", t_sel_target_language_explain_can_be_disabled),
+     ("選取：Groq 相容端點也能解釋", t_sel_groq_compatible_endpoint_can_explain),
+     ("選取：沒 AI 引擎不顯示解釋", t_sel_no_explain_button_without_ai),
+     ("選取：雙擊、三擊也算選取", t_click_tracker_drag_and_double_click),
+     ("選取：雙擊偵測可關閉", t_click_tracker_double_click_can_be_disabled),
+     ("選取：命令列視窗不自動複製", t_passive_capture_skips_console),
      ("選取：略過過短過長", t_sel_skips_too_short_and_long),
      ("選取：略過非文字", t_sel_skips_non_text)])
 
@@ -1958,6 +2041,896 @@ run([("品牌：反白版只翻轉人形", t_brand_white_version_flips_only_the_
      ("品牌：缺少 QtSvg 時安靜降級", t_brand_degrades_without_qtsvg),
      ("品牌：任何尺寸都不拋例外", t_brand_never_raises),
      ("品牌：三個放置點都有防呆", t_brand_ui_guards_against_missing_mark)])
+
+
+# ---------------------------------------------------------- 截圖／圖片翻譯
+from qtrans import ocr as ocrmod
+
+
+def _img():
+    return ocrmod.ImagePayload(encoded=b"\x89PNGfake", mime="image/png",
+                               bgra=b"\x00" * 16, width=2, height=2)
+
+
+def _ocr_cfg(engine="auto", gemini_key="", openai_base=""):
+    cfg = cfgmod.load()
+    cfg["ocr"] = {"engine": engine, "windows_lang": ""}
+    cfg["engines"]["gemini"]["api_key"] = gemini_key
+    cfg["engines"]["openai"]["base_url"] = openai_base
+    cfg["retry"] = {"attempts": 0}
+    return cfg
+
+
+def t_ocr_tidy_cjk_spaces():
+    """Windows OCR 會把每個漢字隔一個空白，英文單字間的空白要保留。"""
+    assert ocrmod.tidy_line("光 合 作 用 是 植 物") == "光合作用是植物"
+    assert ocrmod.tidy_line("Hello world 你 好") == "Hello world 你好"
+    assert ocrmod.tidy_line("溫 度 25 ° C") == "溫度 25 ° C"
+    assert ocrmod.tidy_line("（ 一 ） 實 驗 目 的") == "（一）實驗目的"
+
+
+def t_ocr_tidy_text():
+    assert ocrmod.tidy_text("```\nline1\nline2\n```") == "line1\nline2"
+    assert ocrmod.tidy_text("[NO_TEXT]") == ""
+    assert ocrmod.tidy_text("a\n\n\n\nb") == "a\n\nb"
+    assert ocrmod.tidy_text("  \r\nA\r\nB  ") == "A\nB"
+
+
+def t_ocr_default_config():
+    cfg = cfgmod.load()
+    assert cfg["ocr"]["engine"] == "auto"
+    hk = cfg["hotkeys"]["ocr"]
+    assert hk["ctrl"] and hk["alt"] and hk["key"] == "Q"
+    assert hotkeys.describe(hk) == "Ctrl+Alt+Q"
+
+
+def t_ocr_windows_unavailable_off_windows():
+    """在非 Windows 上要誠實說不能用，而且不可以拋例外。"""
+    if sys.platform != "win32":
+        assert ocrmod.windows_unavailable_reason()
+        assert ocrmod.windows_languages() == []
+
+
+def t_ocr_chain_auto():
+    restore = _patch(ocrmod, "windows_unavailable_reason", lambda: "")
+    try:
+        assert ocrmod.chain(_ocr_cfg("auto", gemini_key="k")) == ["gemini", "windows"]
+        assert ocrmod.chain(_ocr_cfg("auto")) == ["windows"], "沒有金鑰就只能用 Windows"
+    finally:
+        restore()
+    restore = _patch(ocrmod, "windows_unavailable_reason", lambda: "沒裝")
+    try:
+        assert ocrmod.chain(_ocr_cfg("auto", gemini_key="k")) == ["gemini"]
+        assert ocrmod.chain(_ocr_cfg("auto")) == []
+    finally:
+        restore()
+
+
+def t_ocr_chain_explicit_no_fallback():
+    """使用者明確指定的辨識方式，失敗要讓他知道，不能默默換掉。"""
+    assert ocrmod.chain(_ocr_cfg("windows", gemini_key="k")) == ["windows"]
+    assert ocrmod.chain(_ocr_cfg("openai")) == ["openai"]
+
+
+def t_ocr_nothing_available_message():
+    restore = _patch(ocrmod, "windows_unavailable_reason", lambda: "沒裝")
+    try:
+        ocrmod.recognize(_img(), _ocr_cfg("auto"))
+    except ocrmod.OcrError as exc:
+        assert "Gemini" in str(exc) and "requirements" in str(exc)
+    else:
+        raise AssertionError("沒有任何辨識方式時應該要說明怎麼設定")
+    finally:
+        restore()
+
+
+def t_ocr_gemini_payload_and_parse():
+    sent = {}
+
+    def fake_post(url, **kw):
+        sent["url"] = url
+        sent["body"] = json.loads(kw["data"].decode("utf-8"))
+        sent["headers"] = kw["headers"]
+        return FakeResp({"candidates": [{"content": {"parts": [
+            {"text": "光 合 作 用\nPhotosynthesis"}]}}]})
+
+    restore = _patch(engines, "http", lambda: FakeSession(post=fake_post))
+    try:
+        res = ocrmod.recognize(_img(), _ocr_cfg("gemini", gemini_key="KEY"))
+    finally:
+        restore()
+    assert res.text == "光合作用\nPhotosynthesis"
+    assert ":generateContent" in sent["url"]
+    assert sent["headers"]["x-goog-api-key"] == "KEY"
+    parts = sent["body"]["contents"][0]["parts"]
+    inline = parts[0]["inline_data"]
+    assert inline["mime_type"] == "image/png"
+    import base64
+    assert base64.b64decode(inline["data"]) == b"\x89PNGfake"
+    assert "Transcribe" in parts[1]["text"]
+    assert "Gemini" in res.engine
+
+
+def t_ocr_gemini_blocked():
+    restore = _patch(engines, "http", lambda: FakeSession(
+        post=lambda *a, **k: FakeResp({"promptFeedback": {"blockReason": "SAFETY"}})))
+    try:
+        ocrmod.recognize(_img(), _ocr_cfg("gemini", gemini_key="KEY"))
+    except ocrmod.OcrError as exc:
+        assert "SAFETY" in str(exc)
+    else:
+        raise AssertionError("被拒絕時要回報原因")
+    finally:
+        restore()
+
+
+def t_ocr_openai_payload():
+    sent = {}
+
+    def fake_post(url, **kw):
+        sent["url"] = url
+        sent["body"] = json.loads(kw["data"].decode("utf-8"))
+        return FakeResp({"choices": [{"message": {"content": "Hello"}}]})
+
+    restore = _patch(engines, "http", lambda: FakeSession(post=fake_post))
+    try:
+        res = ocrmod.recognize(_img(), _ocr_cfg("openai", openai_base="http://localhost:11434/v1"))
+    finally:
+        restore()
+    assert res.text == "Hello"
+    assert sent["url"] == "http://localhost:11434/v1/chat/completions"
+    content = sent["body"]["messages"][0]["content"]
+    assert content[1]["type"] == "image_url"
+    assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def t_ocr_auto_falls_back_to_windows():
+    """Gemini 失敗（例如額度用完）時，auto 模式改用 Windows OCR。"""
+    calls = []
+    r1 = _patch(ocrmod, "windows_unavailable_reason", lambda: "")
+    r2 = _patch(ocrmod, "recognize_windows",
+                lambda img, lang="": calls.append(lang) or ocrmod.OcrResult("ok", "Windows OCR"))
+    r3 = _patch(engines, "http", lambda: FakeSession(
+        post=lambda *a, **k: FakeResp({}, status=403)))
+    try:
+        res = ocrmod.recognize(_img(), _ocr_cfg("auto", gemini_key="KEY"))
+    finally:
+        r3(); r2(); r1()
+    assert res.text == "ok" and calls == [""]
+
+
+def t_ocr_all_fail_lists_each():
+    r1 = _patch(ocrmod, "windows_unavailable_reason", lambda: "")
+    r2 = _patch(ocrmod, "recognize_windows",
+                lambda img, lang="": (_ for _ in ()).throw(ocrmod.OcrError("沒有中文元件")))
+    r3 = _patch(engines, "http", lambda: FakeSession(
+        post=lambda *a, **k: FakeResp({}, status=403)))
+    try:
+        ocrmod.recognize(_img(), _ocr_cfg("auto", gemini_key="KEY"))
+    except ocrmod.OcrError as exc:
+        msg = str(exc)
+        assert "Gemini" in msg and "沒有中文元件" in msg, msg
+    else:
+        raise AssertionError("全部失敗要拋錯")
+    finally:
+        r3(); r2(); r1()
+
+
+def t_ocr_cancel_stops_before_request():
+    ev = threading.Event()
+    ev.set()
+    try:
+        ocrmod.recognize(_img(), _ocr_cfg("gemini", gemini_key="KEY"), ev)
+    except engines.Cancelled:
+        pass
+    else:
+        raise AssertionError("已取消就不該再送出請求")
+
+
+def t_ocr_windows_path_with_fake_winrt():
+    """用假的 WinRT 模組跑一次 Windows OCR 的程式路徑，抓拼字與呼叫順序錯誤。
+
+    真正的 WinRT 只有 Windows 有；這裡確認的是「我們怎麼呼叫它」：
+    像素格式、尺寸、await、逐行重組與漢字空白清除。
+    """
+    import types
+    calls = {}
+
+    class Lang:
+        def __init__(self, tag):
+            self.language_tag, self.display_name = tag, tag
+
+    class Line:
+        def __init__(self, text):
+            self.text = text
+
+    class Result:
+        lines = [Line("光 合 作 用"), Line("Hello world")]
+
+    class Engine:
+        recognizer_language = Lang("zh-Hant-TW")
+
+        def recognize_async(self, bitmap):
+            calls["bitmap"] = bitmap
+
+            async def _co():
+                return Result()
+            return _co()
+
+    class OcrEngine:
+        max_image_dimension = 10000
+        available_recognizer_languages = [Lang("zh-Hant-TW"), Lang("en-US")]
+
+        @staticmethod
+        def try_create_from_user_profile_languages():
+            return Engine()
+
+        @staticmethod
+        def try_create_from_language(lang):
+            calls["lang"] = lang.language_tag
+            return None if lang.language_tag == "xx" else Engine()
+
+    class SoftwareBitmap:
+        @staticmethod
+        def create_copy_from_buffer(buf, fmt, w, h, alpha):
+            return ("bitmap", bytes(buf), fmt, w, h, alpha)
+
+    mods = {
+        "winrt": types.ModuleType("winrt"),
+        "winrt.runtime": types.ModuleType("winrt.runtime"),
+        "winrt.windows": types.ModuleType("winrt.windows"),
+        "winrt.windows.media": types.ModuleType("winrt.windows.media"),
+        "winrt.windows.media.ocr": types.ModuleType("winrt.windows.media.ocr"),
+        "winrt.windows.graphics": types.ModuleType("winrt.windows.graphics"),
+        "winrt.windows.graphics.imaging": types.ModuleType("winrt.windows.graphics.imaging"),
+        "winrt.windows.globalization": types.ModuleType("winrt.windows.globalization"),
+        "winrt.windows.foundation": types.ModuleType("winrt.windows.foundation"),
+        "winrt.windows.foundation.collections": types.ModuleType("winrt.windows.foundation.collections"),
+    }
+    mods["winrt.runtime"].ApartmentType = types.SimpleNamespace(MTA=1)
+    mods["winrt.runtime"].init_apartment = lambda t: calls.setdefault("apartment", t)
+    mods["winrt.windows.media.ocr"].OcrEngine = OcrEngine
+    img_mod = mods["winrt.windows.graphics.imaging"]
+    img_mod.SoftwareBitmap = SoftwareBitmap
+    img_mod.BitmapPixelFormat = types.SimpleNamespace(BGRA8=87)
+    img_mod.BitmapAlphaMode = types.SimpleNamespace(PREMULTIPLIED=0)
+    mods["winrt.windows.globalization"].Language = Lang
+
+    saved = {k: sys.modules.get(k) for k in mods}
+    sys.modules.update(mods)
+    r1 = _patch(ocrmod, "IS_WINDOWS", True)
+    try:
+        assert ocrmod.windows_unavailable_reason() == ""
+        assert ocrmod.windows_languages() == [("zh-Hant-TW", "zh-Hant-TW"), ("en-US", "en-US")]
+        res = ocrmod.recognize_windows(_img())
+        assert res.text == "光合作用\nHello world", res.text
+        assert "zh-Hant-TW" in res.engine
+        bm = calls["bitmap"]
+        assert bm[2] == 87 and bm[3] == 2 and bm[4] == 2 and bm[1] == b"\x00" * 16
+        assert calls["apartment"] == 1
+        ocrmod.recognize_windows(_img(), "en-US")
+        assert calls["lang"] == "en-US"
+        try:
+            ocrmod.recognize_windows(_img(), "xx")
+        except ocrmod.OcrError as exc:
+            assert "光學字元辨識" in str(exc)
+        else:
+            raise AssertionError("語言元件沒裝要說明怎麼裝")
+        big = ocrmod.ImagePayload(b"", "image/png", b"", 20000, 10)
+        try:
+            ocrmod.recognize_windows(big)
+        except ocrmod.OcrError as exc:
+            assert "太大" in str(exc)
+        else:
+            raise AssertionError("超過尺寸上限要提示")
+    finally:
+        r1()
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+class _Recorder:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *a, **k: self.calls.append((name, a))
+
+
+class _OcrApp:
+    """只取 QTransApp 的圖片相關方法來測。"""
+
+    def __init__(self):
+        self.cfg = cfgmod.load()
+        self.popup = _Recorder()
+        self.popup.current_engine = lambda: "google_free"
+        self.popup.current_target = lambda: "zh-TW"
+        self.main = _Recorder()
+        self.translated = []
+        self._ocr_pending = {}
+        self._ocr_cancel = None
+        self.snips = []
+
+    def _translate(self, text, engine_id, src, tgt, origin, is_retry=False):
+        self.translated.append((text, origin))
+
+    def start_snip(self, origin="popup", purpose="translate"):
+        self.snips.append(origin if purpose == "translate" else f"{origin}:{purpose}")
+
+    _on_ocr_done = appmod.QTransApp._on_ocr_done
+    _on_ocr_failed = appmod.QTransApp._on_ocr_failed
+    _on_hotkey_action = appmod.QTransApp._on_hotkey_action
+
+
+def t_app_ocr_result_goes_to_translation():
+    app = _OcrApp()
+    app._ocr_pending[7] = "popup"
+    app._on_ocr_done(7, ocrmod.OcrResult("Hello", "Windows OCR"))
+    assert app.translated == [("Hello", "popup")]
+    names = [c[0] for c in app.popup.calls]
+    assert "show_loading" in names and "set_ocr_note" in names
+
+
+def t_app_ocr_empty_shows_error():
+    app = _OcrApp()
+    app._ocr_pending[3] = "main"
+    app._on_ocr_done(3, ocrmod.OcrResult("  ", "Windows OCR"))
+    assert app.translated == [], "沒有文字不該送翻譯"
+    assert app.main.calls and app.main.calls[0][0] == "show_error"
+
+
+def t_app_ocr_stale_result_ignored():
+    """使用者已經開始下一次截圖或翻譯，上一次的辨識結果不能跳出來蓋掉。"""
+    app = _OcrApp()
+    app._on_ocr_done(99, ocrmod.OcrResult("old", "x"))
+    app._on_ocr_failed(99, "boom")
+    assert app.translated == [] and app.popup.calls == [] and app.main.calls == []
+
+
+def t_app_ocr_hotkey_starts_snip():
+    """截圖熱鍵不可以走取選取文字那條路（會送 Ctrl+C、動到剪貼簿）。"""
+    app = _OcrApp()
+    restore = _patch(appmod, "QThreadPool", None)   # 若誤走擷取流程會直接炸
+    try:
+        app._on_hotkey_action("ocr")
+    finally:
+        restore()
+    assert app.snips == ["popup"]
+
+
+def t_app_ocr_hotkey_registered():
+    import inspect
+    src = inspect.getsource(appmod.QTransApp._start_hotkeys)
+    assert '"ocr"' in src, "截圖熱鍵沒有註冊"
+
+
+def t_ui_snip_image_paths():
+    from qtrans import ui_snip
+    assert ui_snip.is_image_path("C:/a/B.JPG")
+    assert ui_snip.is_image_path("x.webp")
+    assert not ui_snip.is_image_path("x.pdf")
+    assert not ui_snip.is_image_path("")
+
+
+run([("圖片：漢字間空白清除", t_ocr_tidy_cjk_spaces),
+     ("圖片：整段文字整理", t_ocr_tidy_text),
+     ("圖片：預設設定與熱鍵", t_ocr_default_config),
+     ("圖片：非 Windows 誠實標示", t_ocr_windows_unavailable_off_windows),
+     ("圖片：auto 的嘗試順序", t_ocr_chain_auto),
+     ("圖片：指定引擎不備援", t_ocr_chain_explicit_no_fallback),
+     ("圖片：沒有可用方式時說明設定", t_ocr_nothing_available_message),
+     ("圖片：Gemini 請求格式與解析", t_ocr_gemini_payload_and_parse),
+     ("圖片：Gemini 拒絕時回報原因", t_ocr_gemini_blocked),
+     ("圖片：OpenAI 相容請求格式", t_ocr_openai_payload),
+     ("圖片：Gemini 失敗改用 Windows", t_ocr_auto_falls_back_to_windows),
+     ("圖片：全部失敗列出每家原因", t_ocr_all_fail_lists_each),
+     ("圖片：取消後不送請求", t_ocr_cancel_stops_before_request),
+     ("圖片：Windows OCR 呼叫路徑（假 WinRT）", t_ocr_windows_path_with_fake_winrt),
+     ("圖片：辨識結果接上翻譯流程", t_app_ocr_result_goes_to_translation),
+     ("圖片：沒辨識到字顯示提示", t_app_ocr_empty_shows_error),
+     ("圖片：過期的辨識結果被丟棄", t_app_ocr_stale_result_ignored),
+     ("圖片：截圖熱鍵不碰剪貼簿", t_app_ocr_hotkey_starts_snip),
+     ("圖片：截圖熱鍵有註冊", t_app_ocr_hotkey_registered),
+     ("圖片：圖片副檔名判斷", t_ui_snip_image_paths)])
+
+
+# ------------------------------------------------- Claude／ChatGPT／解釋模式
+from qtrans import explain as explainmod
+from qtrans import worker as workermod
+
+
+def _llm_cfg(**keys):
+    cfg = cfgmod.load()
+    cfg["retry"] = {"attempts": 0}
+    for eid, key in keys.items():
+        cfg["engines"][eid]["api_key"] = key
+    return cfg
+
+
+def t_new_engine_defaults():
+    cfg = cfgmod.load()
+    assert cfg["engines"]["claude"]["model"] == "claude-opus-5-5"
+    assert cfg["engines"]["claude"]["effort"] == "low"
+    assert cfg["engines"]["chatgpt"]["model"] == "gpt-5.6-luna"
+    assert ("engines", "claude", "api_key") in cfgmod.SECRET_PATHS
+    assert ("engines", "chatgpt", "api_key") in cfgmod.SECRET_PATHS
+    assert engines.Claude.is_llm and engines.Claude.supports_stream
+    assert engines.ChatGPT.is_llm and engines.ChatGPT.supports_stream
+    assert engines.ChatGPT(cfg).unavailable_reason(), "沒金鑰要標示未設定"
+
+
+def t_old_config_gets_new_engines_in_fallback():
+    """舊設定檔的備援順序沒有新引擎，載入時要補上，不然填了金鑰也不會備援。"""
+    cfgmod.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    backup = cfgmod.CONFIG_PATH.read_text(encoding="utf-8") if cfgmod.CONFIG_PATH.exists() else None
+    try:
+        cfgmod.CONFIG_PATH.write_text(json.dumps(
+            {"fallback_order": ["deepl", "gemini"]}), encoding="utf-8")
+        order = cfgmod.load()["fallback_order"]
+        assert order[:2] == ["deepl", "gemini"], "使用者原本的順序不能被打亂"
+        assert "claude" in order and "chatgpt" in order
+        assert cfgmod.DEFAULTS["fallback_order"].count("claude") == 1, "不可以改到預設值"
+    finally:
+        if backup is None:
+            cfgmod.CONFIG_PATH.unlink()
+        else:
+            cfgmod.CONFIG_PATH.write_text(backup, encoding="utf-8")
+
+
+def t_chatgpt_stream_payload():
+    sent = {}
+
+    def fake_post(url, **kw):
+        sent["url"], sent["headers"] = url, kw["headers"]
+        sent["body"] = json.loads(kw["data"].decode("utf-8"))
+        return FakeStream(['data: {"choices":[{"delta":{"content":"你"}}]}',
+                           'data: {"choices":[{"delta":{"content":"好"}}]}',
+                           "data: [DONE]"])
+
+    got = []
+    restore = _patch(engines, "http", lambda: FakeSession(post=fake_post))
+    try:
+        res = engines.ChatGPT(_llm_cfg(chatgpt="sk-x")).translate_stream(
+            "Hello", "auto", "zh-TW", got.append)
+    finally:
+        restore()
+    assert res.text == "你好" and got == ["你", "好"]
+    assert sent["url"] == "https://api.openai.com/v1/chat/completions"
+    assert sent["headers"]["Authorization"] == "Bearer sk-x"
+    body = sent["body"]
+    assert body["model"] == "gpt-5.6-luna" and body["stream"] is True
+    assert body["reasoning_effort"] == "low"
+    assert "temperature" not in body, "GPT-5 系列推理模型不接受 temperature"
+    assert "ChatGPT" in res.engine
+
+
+def t_chatgpt_ignores_compatible_endpoint():
+    """ChatGPT 一律走官方網址，不受相容端點設定影響（那裡常是本地模型）。"""
+    sent = {}
+    cfg = _llm_cfg(chatgpt="sk-x")
+    cfg["engines"]["openai"]["base_url"] = "http://localhost:11434/v1"
+
+    def fake_post(url, **kw):
+        sent["url"] = url
+        return FakeResp({"choices": [{"message": {"content": "ok"}}]})
+
+    restore = _patch(engines, "http", lambda: FakeSession(post=fake_post))
+    try:
+        engines.ChatGPT(cfg).translate("hi", "auto", "zh-TW")
+    finally:
+        restore()
+    assert sent["url"].startswith("https://api.openai.com/")
+
+
+class _FakeClaudeStream:
+    def __init__(self, pieces, final):
+        self.pieces, self.final = pieces, final
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.closed = True
+        return False
+
+    @property
+    def text_stream(self):
+        yield from self.pieces
+
+    def get_final_message(self):
+        return self.final
+
+
+def _claude_message(text, stop="end_turn", model="claude-opus-5-5", category=None):
+    import types
+    return types.SimpleNamespace(
+        content=[types.SimpleNamespace(type="thinking", thinking=""),
+                 types.SimpleNamespace(type="text", text=text)],
+        stop_reason=stop, model=model,
+        stop_details=types.SimpleNamespace(category=category) if category else None)
+
+
+def _fake_claude(pieces, final, record):
+    import types
+
+    def stream(**params):
+        record.update(params)
+        record["stream"] = _FakeClaudeStream(pieces, final)
+        return record["stream"]
+
+    beta = types.SimpleNamespace(messages=types.SimpleNamespace(stream=stream))
+    return lambda *a, **k: types.SimpleNamespace(beta=beta)
+
+
+def t_claude_stream_params():
+    rec, got = {}, []
+    restore = _patch(engines, "_claude_client",
+                     _fake_claude(["你", "好"], _claude_message("你好"), rec))
+    try:
+        res = engines.Claude(_llm_cfg(claude="sk-ant")).translate_stream(
+            "Hello", "auto", "zh-TW", got.append)
+    finally:
+        restore()
+    assert res.text == "你好" and got == ["你", "好"]
+    assert rec["model"] == "claude-opus-5-5"
+    assert rec["output_config"] == {"effort": "low"}
+    assert rec["fallbacks"] == "default" and rec["betas"] == ["server-side-fallback-2026-07-01"]
+    assert "temperature" not in rec and "thinking" not in rec
+    assert rec["max_tokens"] >= 4000
+    assert "Hello" in rec["messages"][0]["content"]
+    assert "claude-opus-5-5" in res.engine
+
+
+def t_claude_reports_fallback_model():
+    """拒答備援換了模型時，標示實際完成的模型。"""
+    rec = {}
+    restore = _patch(engines, "_claude_client", _fake_claude(
+        ["ok"], _claude_message("ok", model="claude-opus-4-8"), rec))
+    try:
+        res = engines.Claude(_llm_cfg(claude="k")).translate("x", "auto", "zh-TW")
+    finally:
+        restore()
+    assert "claude-opus-4-8" in res.engine
+
+
+def t_claude_refusal():
+    restore = _patch(engines, "_claude_client", _fake_claude(
+        [], _claude_message("", stop="refusal", category="cyber"), {}))
+    try:
+        engines.Claude(_llm_cfg(claude="k")).translate("x", "auto", "zh-TW")
+    except engines.EngineError as exc:
+        assert "cyber" in str(exc)
+    else:
+        raise AssertionError("拒答要回報原因")
+    finally:
+        restore()
+
+
+def t_claude_cancel_closes_stream():
+    rec = {}
+    ev = threading.Event()
+
+    def on_token(_p):
+        ev.set()            # 收到第一段就模擬使用者選了新文字
+
+    restore = _patch(engines, "_claude_client",
+                     _fake_claude(["a", "b", "c"], _claude_message("abc"), rec))
+    try:
+        engines.Claude(_llm_cfg(claude="k")).translate_stream("x", "auto", "zh-TW",
+                                                               on_token, ev)
+    except engines.Cancelled:
+        pass
+    else:
+        raise AssertionError("取消後要停止")
+    finally:
+        restore()
+    assert rec["stream"].closed, "取消時要關閉串流"
+
+
+def t_claude_no_key():
+    try:
+        engines.Claude(_llm_cfg()).translate("x", "auto", "zh-TW")
+    except engines.EngineError as exc:
+        assert "金鑰" in str(exc)
+    else:
+        raise AssertionError
+
+
+def t_claude_error_mapping():
+    try:
+        import anthropic
+        import httpx2 as httpx
+    except Exception:
+        return      # 沒裝 SDK 的環境略過；對應邏輯在有 SDK 的環境測
+    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+
+    def make(cls, code):
+        return cls("boom", response=httpx.Response(code, request=req), body=None)
+
+    e = engines._claude_error(make(anthropic.AuthenticationError, 401))
+    assert "金鑰" in str(e) and not e.retryable
+    e = engines._claude_error(make(anthropic.RateLimitError, 429))
+    assert e.retryable and e.status == 429
+    e = engines._claude_error(make(anthropic.InternalServerError, 500))
+    assert e.retryable
+    e = engines._claude_error(make(anthropic.NotFoundError, 404))
+    assert "模型" in str(e)
+    e = engines._claude_error(anthropic.APIConnectionError(request=req))
+    assert e.retryable
+
+
+def t_ocr_chain_includes_claude_chatgpt():
+    restore = _patch(ocrmod, "windows_unavailable_reason", lambda: "")
+    try:
+        cfg = _llm_cfg(claude="k", chatgpt="k")
+        cfg["ocr"] = {"engine": "auto"}
+        assert ocrmod.chain(cfg) == ["claude", "chatgpt", "windows"]
+    finally:
+        restore()
+
+
+def t_ocr_claude_image_block():
+    rec = {}
+    restore = _patch(engines, "_claude_client",
+                     _fake_claude(["Hi"], _claude_message("Hi"), rec))
+    try:
+        cfg = _llm_cfg(claude="k")
+        cfg["ocr"] = {"engine": "claude"}
+        res = ocrmod.recognize(_img(), cfg)
+    finally:
+        restore()
+    content = rec["messages"][0]["content"]
+    assert content[0]["type"] == "image"
+    assert content[0]["source"]["media_type"] == "image/png"
+    assert res.text == "Hi" and "Claude" in res.engine
+
+
+def t_explain_prompt():
+    cfg = cfgmod.load()
+    p = explainmod.build_prompt(cfg, "Mitochondria", "zh-TW")
+    assert "Mitochondria" in p and "Traditional Chinese" in p
+    assert explainmod.IMAGE_PLACEHOLDER in explainmod.build_prompt(cfg, "", "zh-TW")
+    cfg["explain"] = {"prompt": "給國中生：{text} 用 {target_name}"}
+    assert explainmod.build_prompt(cfg, "DNA", "en") == "給國中生：DNA 用 English"
+
+
+def t_explain_chain():
+    cfg = _llm_cfg(gemini="g", claude="c")
+    cfg["engines"]["openai"]["base_url"] = ""
+    cfg["explain"] = {"engine": "auto"}
+    assert explainmod.chain(cfg, "claude")[0] == "claude"
+    assert explainmod.chain(cfg, "google_free")[0] == "gemini", "不是 LLM 時依備援順序挑"
+    assert "google_free" not in explainmod.chain(cfg, "google_free")
+    cfg["explain"] = {"engine": "claude"}
+    assert explainmod.chain(cfg, "google_free")[0] == "claude"
+    empty = _llm_cfg()
+    empty["engines"]["openai"]["base_url"] = ""
+    assert explainmod.chain(empty, "google_free") == []
+    # 相容端點留著官方預設網址但沒金鑰：不能算可用（送出去只會 401）
+    assert explainmod.chain(_llm_cfg(), "google_free") == []
+    local = _llm_cfg()
+    local["engines"]["openai"]["base_url"] = "http://localhost:11434/v1"
+    assert explainmod.chain(local, "google_free") == ["openai"], "本地模型不需要金鑰"
+
+
+def t_explain_gemini_with_image():
+    sent = {}
+
+    def fake_post(url, **kw):
+        sent["url"] = url
+        sent["body"] = json.loads(kw["data"].decode("utf-8"))
+        return FakeStream(['data: {"candidates":[{"content":{"parts":[{"text":"這是"}]}}]}',
+                           'data: {"candidates":[{"content":{"parts":[{"text":"細胞"}]}}]}'])
+
+    got = []
+    restore = _patch(engines, "http", lambda: FakeSession(post=fake_post))
+    try:
+        text, label = explainmod.ask("gemini", _llm_cfg(gemini="g"), "說明", _img(), got.append)
+    finally:
+        restore()
+    assert text == "這是細胞" and got == ["這是", "細胞"]
+    parts = sent["body"]["contents"][0]["parts"]
+    assert "inline_data" in parts[0] and parts[1]["text"] == "說明"
+    assert "streamGenerateContent" in sent["url"]
+
+
+def t_explain_chatgpt_with_image():
+    sent = {}
+
+    def fake_post(url, **kw):
+        sent["body"] = json.loads(kw["data"].decode("utf-8"))
+        return FakeStream(['data: {"choices":[{"delta":{"content":"OK"}}]}', "data: [DONE]"])
+
+    restore = _patch(engines, "http", lambda: FakeSession(post=fake_post))
+    try:
+        text, label = explainmod.ask("chatgpt", _llm_cfg(chatgpt="k"), "說明", _img())
+    finally:
+        restore()
+    content = sent["body"]["messages"][0]["content"]
+    assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert "temperature" not in sent["body"] and text == "OK"
+
+
+def t_explain_rejects_non_llm():
+    try:
+        explainmod.ask("google_free", cfgmod.load(), "x")
+    except engines.EngineError:
+        pass
+    else:
+        raise AssertionError
+
+
+def t_explain_task_no_engine_message():
+    sig = workermod.TranslateSignals()
+    failed = []
+    sig.failed.connect(lambda rid, msg: failed.append(msg))
+    workermod._ExplainTask(1, cfgmod.load(), [], "p", None, "x", "zh-TW",
+                           sig, threading.Event()).run()
+    assert failed and "金鑰" in failed[0]
+
+
+def t_explain_task_fallback():
+    sig = workermod.TranslateSignals()
+    done = []
+    sig.done.connect(lambda rid, res: done.append(res))
+    calls = []
+
+    def fake_ask(eid, cfg, prompt, image, on_token, cancel):
+        calls.append(eid)
+        if eid == "gemini":
+            raise engines.EngineError("額度用完", retryable=True)
+        return "說明內容", "Claude · x"
+
+    restore = _patch(explainmod, "ask", fake_ask)
+    try:
+        workermod._ExplainTask(2, cfgmod.load(), ["gemini", "claude"], "p", None, "DNA",
+                               "zh-TW", sig, threading.Event()).run()
+    finally:
+        restore()
+    assert calls == ["gemini", "claude"]
+    assert done[0].text == "說明內容" and done[0].engine_id == "claude"
+    assert "已自動改用" in done[0].note and done[0].source_text == "DNA"
+
+
+class _ExplainApp(_OcrApp):
+    def __init__(self):
+        super().__init__()
+        self._pending = {}
+        self._explain_reqs = set()
+        self._explain_ctx = None
+        self.history = None
+        self.translator = _Recorder()
+        self.explained = []
+        self.popup.mode = "explain"
+
+    def _explain(self, text, image, engine_id, tgt, origin):
+        self.explained.append((text, image, engine_id, tgt, origin))
+
+    _on_translation_done = appmod.QTransApp._on_translation_done
+    _on_translation_failed = appmod.QTransApp._on_translation_failed
+    _on_popup_retranslate = appmod.QTransApp._on_popup_retranslate
+    _finish_explain = appmod.QTransApp._finish_explain
+
+
+def t_app_explain_result_skips_translation_logic():
+    app = _ExplainApp()
+    app._pending[5] = "popup"
+    app._explain_reqs.add(5)
+    res = engines.Result(text="說明", engine="Claude", source_text="中文內容",
+                         target_lang="zh-TW")
+    app._on_translation_done(5, res)
+    assert ("show_result", (res,)) in app.popup.calls
+    assert app.translated == [], "原文是中文也不可以被當成翻譯自動改譯英文"
+    assert not app._explain_reqs
+
+
+def t_app_explain_failure_title():
+    app = _ExplainApp()
+    app._pending[6] = "main"
+    app._explain_reqs.add(6)
+    titles = []
+    app.main.show_error = lambda msg, title="": titles.append(title)
+    app._on_translation_failed(6, "boom")
+    assert titles == ["解釋失敗"]
+
+
+def t_app_popup_engine_switch_reexplains():
+    app = _ExplainApp()
+    app._explain_ctx = {"text": "", "image": "IMG"}
+    app._last_source = ""
+    app._on_popup_retranslate("chatgpt", "en")
+    assert app.explained == [("", "IMG", "chatgpt", "en", "popup")]
+
+
+class _ModeApp(_ExplainApp):
+    def __init__(self):
+        super().__init__()
+        self.ocr_started = []
+
+    def _start_ocr(self, image, origin):
+        self.ocr_started.append((image, origin))
+
+    def _translate(self, text, engine_id, src, tgt, origin, is_retry=False):
+        self.translated.append((text, engine_id, tgt, origin))
+
+    _on_popup_mode_switch = appmod.QTransApp._on_popup_mode_switch
+    _on_badge_explain = appmod.QTransApp._on_badge_explain
+
+
+def t_app_popup_switch_to_explain_text():
+    app = _ModeApp()
+    app._last_source = "Hello world"
+    app._on_popup_mode_switch("explain")
+    assert app.explained == [("Hello world", None, "google_free", "zh-TW", "popup")]
+
+
+def t_app_popup_switch_to_translate():
+    app = _ModeApp()
+    app._explain_ctx = {"text": "Bonjour", "image": None}
+    app._on_popup_mode_switch("translate")
+    assert app.translated == [("Bonjour", "google_free", "zh-TW", "popup")]
+    # 圖片解釋切回翻譯：先辨識文字
+    app = _ModeApp()
+    app._last_source = ""
+    app._explain_ctx = {"text": "", "image": "IMG"}
+    app._on_popup_mode_switch("translate")
+    assert app.ocr_started == [("IMG", "popup")] and not app.translated
+
+
+def t_app_badge_explain():
+    app = _ModeApp()
+    app._badge_text = "量子糾纏"
+    app._on_badge_explain()
+    assert app.explained == [("量子糾纏", None, "", "zh-TW", "popup")]
+
+
+def t_app_explain_hotkeys():
+    import inspect
+    src = inspect.getsource(appmod.QTransApp._start_hotkeys)
+    assert '"explain"' in src and '"explain_snip"' in src
+    app = _OcrApp()
+    app._on_hotkey_action("explain_snip")
+    assert app.snips == ["popup:explain"]
+    hk = cfgmod.load()["hotkeys"]
+    assert hotkeys.describe(hk["explain"]) == "Ctrl+Alt+E"
+    assert hotkeys.describe(hk["explain_snip"]) == "Ctrl+Alt+W"
+    combos = [hotkeys.describe(hk[k]) for k in ("popup", "main", "speak", "ocr",
+                                                "explain", "explain_snip")]
+    assert len(set(combos)) == len(combos), f"預設熱鍵重複：{combos}"
+
+
+run([("Claude／ChatGPT：預設值與金鑰加密", t_new_engine_defaults),
+     ("Claude／ChatGPT：舊設定補進備援順序", t_old_config_gets_new_engines_in_fallback),
+     ("ChatGPT：串流請求格式", t_chatgpt_stream_payload),
+     ("ChatGPT：不受相容端點網址影響", t_chatgpt_ignores_compatible_endpoint),
+     ("Claude：串流參數（effort、拒答備援、不送 temperature）", t_claude_stream_params),
+     ("Claude：標示實際完成的模型", t_claude_reports_fallback_model),
+     ("Claude：拒答回報原因", t_claude_refusal),
+     ("Claude：取消時關閉串流", t_claude_cancel_closes_stream),
+     ("Claude：沒金鑰的提示", t_claude_no_key),
+     ("Claude：SDK 錯誤對應", t_claude_error_mapping),
+     ("圖片：auto 也會用 Claude／ChatGPT", t_ocr_chain_includes_claude_chatgpt),
+     ("圖片：Claude 視覺請求格式", t_ocr_claude_image_block),
+     ("解釋：提示詞變數", t_explain_prompt),
+     ("解釋：引擎挑選順序", t_explain_chain),
+     ("解釋：Gemini 圖片直接給模型看", t_explain_gemini_with_image),
+     ("解釋：ChatGPT 圖片請求格式", t_explain_chatgpt_with_image),
+     ("解釋：非 LLM 引擎拒絕", t_explain_rejects_non_llm),
+     ("解釋：沒有金鑰時說明怎麼設定", t_explain_task_no_engine_message),
+     ("解釋：失敗自動改用下一個 AI", t_explain_task_fallback),
+     ("解釋：結果不走翻譯的自動改譯", t_app_explain_result_skips_translation_logic),
+     ("解釋：失敗訊息標題", t_app_explain_failure_title),
+     ("解釋：彈窗換引擎重新解釋", t_app_popup_engine_switch_reexplains),
+     ("解釋：彈窗切到解釋", t_app_popup_switch_to_explain_text),
+     ("解釋：彈窗切回翻譯（含圖片）", t_app_popup_switch_to_translate),
+     ("解釋：選取小圖示的解釋按鈕", t_app_badge_explain),
+     ("解釋：熱鍵註冊且不重複", t_app_explain_hotkeys)])
 
 
 # ---------------------------------------------------------------- 結果
