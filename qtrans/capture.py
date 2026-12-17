@@ -462,6 +462,28 @@ OFFICE_DOC_PROCESSES = frozenset({
 })
 
 
+# 檔案總管、桌面、開啟／另存新檔對話框：雙擊是「開資料夾」，拖曳是「搬檔案」，
+# 都不是選字。舊版在這裡會被當成雙擊選字，背景送出的 Ctrl+C 把剛點開的
+# 資料夾複製進剪貼簿，蓋掉使用者複製或剪下的檔案；檔案的剪貼簿內容
+# 由檔案總管自己保管，就算整組格式放回去，「剪下」狀態也救不回來，
+# 於是多點幾層資料夾之後就貼不上了。
+FILE_MANAGER_CLASSES = frozenset({
+    "CabinetWClass",                   # 檔案總管視窗
+    "ExploreWClass",                   # 舊式檔案總管
+    "Progman", "WorkerW",              # 桌面
+    "#32770",                          # 開啟／另存新檔等系統對話框
+})
+FILE_MANAGER_PROCESSES = frozenset({
+    "explorer.exe",                    # 檔案總管、桌面、工作列
+})
+
+
+def foreground_is_file_manager() -> bool:
+    if _foreground_class() in FILE_MANAGER_CLASSES:
+        return True
+    return _foreground_process() in FILE_MANAGER_PROCESSES
+
+
 def foreground_is_spreadsheet() -> bool:
     if _foreground_class() in SPREADSHEET_CLASSES:
         return True
@@ -484,6 +506,8 @@ def get_selection_passively(timeout: float = 0.7, pre_delay: float = 0.18) -> st
     不強制鬆開修飾鍵、偵測到使用者在按鍵就放棄，以及在命令列視窗裡不動作。
     """
     if _foreground_class() in CONSOLE_CLASSES:
+        return ""
+    if foreground_is_file_manager():
         return ""
     if foreground_defers_capture():
         return ""

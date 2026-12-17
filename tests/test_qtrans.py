@@ -1508,6 +1508,29 @@ def t_office_doc_detection():
         capture._foreground_class, capture._foreground_process = old_cls, old_proc
 
 
+def t_passive_capture_skips_file_manager():
+    """檔案總管裡雙擊開資料夾，不可以送 Ctrl+C 蓋掉使用者複製／剪下的檔案。"""
+    sent = []
+    old_cls, old_proc, old_copy = (capture._foreground_class,
+                                   capture._foreground_process, capture._send_copy)
+    capture._send_copy = lambda: sent.append(1)
+    try:
+        capture._foreground_process = lambda: ""
+        for cls in ("CabinetWClass", "Progman", "WorkerW", "#32770"):
+            capture._foreground_class = lambda c=cls: c
+            assert capture.get_selection_passively() == "", cls
+        capture._foreground_class = lambda: "SomethingElse"
+        capture._foreground_process = lambda: "explorer.exe"
+        assert capture.get_selection_passively() == ""
+        assert not sent, "在檔案總管裡仍送出了 Ctrl+C"
+        capture._foreground_process = lambda: "chrome.exe"
+        assert not capture.foreground_is_file_manager()
+    finally:
+        capture._foreground_class = old_cls
+        capture._foreground_process = old_proc
+        capture._send_copy = old_copy
+
+
 def t_sel_skips_too_short_and_long():
     app = _SelApp(_sel_cfg())
     app._handle_mouse_selection("a")
@@ -1543,6 +1566,7 @@ run([("選取：關閉時無反應", t_sel_disabled_does_nothing),
      ("試算表：連點略過、拖曳只顯示圖示", t_sheet_routing_in_hotkey_action),
      ("Word／PPT：雙擊與拖曳都先出圖示、不取字", t_word_double_click_shows_icon_without_capture),
      ("辨識 Word／PowerPoint／WPS", t_office_doc_detection),
+     ("選取：檔案總管／桌面／對話框不自動取字", t_passive_capture_skips_file_manager),
      ("選取：略過過短過長", t_sel_skips_too_short_and_long),
      ("選取：略過非文字", t_sel_skips_non_text)])
 
