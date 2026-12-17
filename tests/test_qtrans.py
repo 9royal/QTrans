@@ -1260,8 +1260,9 @@ def t_sel_translate_mode():
 
 
 def t_sel_skips_target_language():
-    """框選中文時不該跳出來吵（目標語言就是中文）。"""
-    app = _SelApp(_sel_cfg())
+    """框選中文時不該跳出來吵（目標語言就是中文、沒開自動改譯、沒有 AI 可解釋）。"""
+    cfg = _sel_cfg(); cfg["auto_swap_target"] = False
+    app = _SelApp(cfg)
     app._handle_mouse_selection("這是一段中文")
     assert not app.badged and not app.translated
 
@@ -1269,6 +1270,7 @@ def t_sel_skips_target_language():
 def t_sel_target_language_offers_explain():
     """有 AI 引擎時，框選中文改成只給「💡 解釋」，不再完全沒反應。"""
     cfg = _sel_cfg()
+    cfg["auto_swap_target"] = False
     cfg["engines"]["claude"]["api_key"] = "k"
     app = _SelApp(cfg)
     app._handle_mouse_selection("這是一段中文")
@@ -1281,6 +1283,7 @@ def t_sel_target_language_offers_explain():
 
 def t_sel_target_language_explain_can_be_disabled():
     cfg = _sel_cfg(offer_explain_for_target=False)
+    cfg["auto_swap_target"] = False
     cfg["engines"]["claude"]["api_key"] = "k"
     app = _SelApp(cfg)
     app._handle_mouse_selection("這是一段中文")
@@ -1290,6 +1293,7 @@ def t_sel_target_language_explain_can_be_disabled():
 def t_sel_groq_compatible_endpoint_can_explain():
     """OpenAI 相容端點（例如 Groq）有填網址和金鑰，就可以解釋文字。"""
     cfg = _sel_cfg()
+    cfg["auto_swap_target"] = False
     cfg["engines"]["openai"].update(base_url="https://api.groq.com/openai/v1",
                                     api_key="k", model="openai/gpt-oss-120b")
     app = _SelApp(cfg)
@@ -1338,6 +1342,227 @@ def t_passive_capture_skips_console(monkey=None):
         capture._foreground_class = old
 
 
+def t_passive_capture_skips_spreadsheet_class():
+    """Excel 裡連點儲存格不可以觸發自動取字（會跳到資料末端、弄掉複製模式）。"""
+    sent = []
+    old_cls, old_copy = capture._foreground_class, capture._send_copy
+    capture._foreground_class = lambda: "XLMAIN"
+    capture._send_copy = lambda: sent.append(1)
+    try:
+        assert capture.get_selection_passively() == ""
+        assert not sent, "在 Excel 裡仍送出了 Ctrl+C"
+    finally:
+        capture._foreground_class, capture._send_copy = old_cls, old_copy
+
+
+def t_passive_capture_skips_spreadsheet_process():
+    """視窗類別認不出來時（例如 WPS 表格），改看執行檔名。"""
+    sent = []
+    old_cls, old_proc, old_copy = (capture._foreground_class,
+                                   capture._foreground_process, capture._send_copy)
+    capture._foreground_class = lambda: "SomethingElse"
+    capture._send_copy = lambda: sent.append(1)
+    try:
+        for exe in ("excel.exe", "et.exe"):
+            capture._foreground_process = lambda exe=exe: exe
+            assert capture.foreground_is_spreadsheet()
+            assert capture.get_selection_passively() == ""
+        assert not sent
+        capture._foreground_process = lambda: "winword.exe"
+        assert not capture.foreground_is_spreadsheet()
+    finally:
+        capture._foreground_class = old_cls
+        capture._foreground_process = old_proc
+        capture._send_copy = old_copy
+
+
+def t_click_tracker_reports_kind():
+    ct = hotkeys.ClickTracker()
+    ct.down(0, 0); assert ct.up(50, 0, 10.0); assert ct.last_kind == "drag"
+    ct.down(0, 0); ct.up(0, 0, 20.0)
+    ct.down(0, 0); assert ct.up(0, 0, 20.1); assert ct.last_kind == "multi"
+
+
+class _SheetApp(_SelApp):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self._badge_pending = False
+        self.captures = []
+        self.explained = []
+
+    def _capture_for_badge(self, action):
+        self._badge_pending = False
+        self.captures.append(action)
+
+    def _explain(self, text, *a, **k):
+        self.explained.append(text)
+
+    class _Popup:
+        def show_at_cursor(self):
+            pass
+
+    popup = _Popup()
+    _deferred_selection = appmod.QTransApp._deferred_selection
+    _on_badge_clicked = appmod.QTransApp._on_badge_clicked
+    _on_badge_explain = appmod.QTransApp._on_badge_explain
+
+
+def t_sheet_shows_icon_without_capturing():
+    """Excel 拖曳選範圍：只顯示圖示、不取字；按了圖示才取字。"""
+    app = _SheetApp(_sel_cfg())
+    app._deferred_selection()
+    assert app.badged == [""], "試算表裡沒有顯示小圖示"
+    assert app._badge_pending
+    assert not app.captures, "還沒按圖示就去取字了"
+    app._on_badge_clicked()
+    assert app.captures == ["badge_translate"]
+    assert not app._badge_pending
+
+
+def t_sheet_explain_button_captures_first():
+    app = _SheetApp(_sel_cfg())
+    app._deferred_selection()
+    app._on_badge_explain()
+    assert app.captures == ["badge_explain"]
+    assert not app.explained
+
+
+def t_sheet_auto_modes_do_nothing():
+    for mode in ("translate", "speak"):
+        cfg = _sel_cfg(); cfg["select_to_translate"]["mode"] = mode
+        app = _SheetApp(cfg)
+        app._deferred_selection()
+        assert not app.badged and not app.captures and not app.translated
+
+
+def t_sheet_routing_in_hotkey_action():
+    """試算表：連點略過；拖曳只顯示圖示，都不排入背景取字。"""
+    calls = []
+
+    class A:
+        cfg = _sel_cfg()
+        def _debug_select(self, m): calls.append(("debug", m))
+        def _deferred_selection(self): calls.append(("sheet",))
+        def start_snip(self, **k): calls.append(("snip",))
+    old = capture.foreground_is_spreadsheet
+    capture.foreground_is_spreadsheet = lambda: True
+    old_def = capture.foreground_defers_capture
+    capture.foreground_defers_capture = lambda: True
+    old_pool = appmod.QThreadPool
+    class _Pool:
+        @staticmethod
+        def globalInstance():
+            raise AssertionError("試算表裡不該排入背景取字")
+    appmod.QThreadPool = _Pool
+    try:
+        appmod.QTransApp._on_hotkey_action(A(), "mouse_select_click")
+        assert ("sheet",) not in calls
+        appmod.QTransApp._on_hotkey_action(A(), "mouse_select")
+        assert ("sheet",) in calls
+    finally:
+        capture.foreground_is_spreadsheet = old
+        capture.foreground_defers_capture = old_def
+        appmod.QThreadPool = old_pool
+
+
+def t_word_double_click_shows_icon_without_capture():
+    """Word／PowerPoint：雙擊選字照樣出圖示，但不在背景取字。"""
+    calls = []
+
+    class A:
+        cfg = _sel_cfg()
+        def _debug_select(self, m): calls.append(("debug", m))
+        def _deferred_selection(self): calls.append(("deferred",))
+    olds = (capture.foreground_is_spreadsheet, capture.foreground_defers_capture,
+            appmod.QThreadPool)
+    capture.foreground_is_spreadsheet = lambda: False
+    capture.foreground_defers_capture = lambda: True
+    class _Pool:
+        @staticmethod
+        def globalInstance():
+            raise AssertionError("Word 裡不該在背景取字")
+    appmod.QThreadPool = _Pool
+    try:
+        appmod.QTransApp._on_hotkey_action(A(), "mouse_select_click")
+        appmod.QTransApp._on_hotkey_action(A(), "mouse_select")
+        assert calls.count(("deferred",)) == 2
+    finally:
+        (capture.foreground_is_spreadsheet, capture.foreground_defers_capture,
+         appmod.QThreadPool) = olds
+
+
+def t_office_doc_detection():
+    old_cls, old_proc = capture._foreground_class, capture._foreground_process
+    try:
+        capture._foreground_process = lambda: ""
+        for cls in ("OpusApp", "PPTFrameClass", "XLMAIN"):
+            capture._foreground_class = lambda c=cls: c
+            assert capture.foreground_defers_capture(), cls
+        capture._foreground_class = lambda: "Chrome_WidgetWin_1"
+        for exe in ("winword.exe", "powerpnt.exe", "wps.exe", "wpp.exe", "et.exe"):
+            capture._foreground_process = lambda e=exe: e
+            assert capture.foreground_defers_capture(), exe
+        capture._foreground_process = lambda: "chrome.exe"
+        assert not capture.foreground_defers_capture()
+        # Word 不是試算表：連點不該被略過
+        capture._foreground_class = lambda: "OpusApp"
+        capture._foreground_process = lambda: "winword.exe"
+        assert not capture.foreground_is_spreadsheet()
+    finally:
+        capture._foreground_class, capture._foreground_process = old_cls, old_proc
+
+
+def t_passive_capture_skips_file_manager():
+    """檔案總管裡雙擊開資料夾，不可以送 Ctrl+C 蓋掉使用者複製／剪下的檔案。"""
+    sent = []
+    old_cls, old_proc, old_copy = (capture._foreground_class,
+                                   capture._foreground_process, capture._send_copy)
+    capture._send_copy = lambda: sent.append(1)
+    old_focus = capture._focus_class
+    capture._focus_class = lambda: "DirectUIHWND"
+    try:
+        capture._foreground_process = lambda: ""
+        for cls in ("CabinetWClass", "Progman", "WorkerW", "#32770"):
+            capture._foreground_class = lambda c=cls: c
+            assert capture.get_selection_passively() == "", cls
+        capture._foreground_class = lambda: "SomethingElse"
+        capture._foreground_process = lambda: "explorer.exe"
+        assert capture.get_selection_passively() == ""
+        assert not sent, "在檔案總管裡仍送出了 Ctrl+C"
+        capture._foreground_process = lambda: "chrome.exe"
+        assert not capture.foreground_is_file_manager()
+    finally:
+        capture._foreground_class = old_cls
+        capture._foreground_process = old_proc
+        capture._send_copy = old_copy
+        capture._focus_class = old_focus
+
+
+def t_sel_target_language_shows_both_when_auto_swap():
+    """開著「自動改譯為備用語言」時，選中文也要有「譯」（中翻英）和 💡。"""
+    cfg = _sel_cfg()
+    cfg["engines"]["claude"]["api_key"] = "k"
+    app = _SelApp(cfg)
+    app._handle_mouse_selection("這是一段中文")
+    assert app.badge_buttons[-1] == (True, True), app.badge_buttons
+
+
+def t_file_manager_rename_box_still_works():
+    """桌面／檔案總管的重新命名框是文字輸入框，選字照常反應。"""
+    olds = (capture._foreground_class, capture._foreground_process, capture._focus_class)
+    try:
+        capture._foreground_class = lambda: "WorkerW"
+        capture._foreground_process = lambda: "explorer.exe"
+        capture._focus_class = lambda: "Edit"
+        assert not capture.foreground_is_file_manager()
+        capture._focus_class = lambda: "SysListView32"
+        assert capture.foreground_is_file_manager()
+        capture._focus_class = lambda: "DirectUIHWND"
+        assert capture.foreground_is_file_manager()
+    finally:
+        capture._foreground_class, capture._foreground_process, capture._focus_class = olds
+
+
 def t_sel_skips_too_short_and_long():
     app = _SelApp(_sel_cfg())
     app._handle_mouse_selection("a")
@@ -1364,6 +1589,18 @@ run([("選取：關閉時無反應", t_sel_disabled_does_nothing),
      ("選取：雙擊、三擊也算選取", t_click_tracker_drag_and_double_click),
      ("選取：雙擊偵測可關閉", t_click_tracker_double_click_can_be_disabled),
      ("選取：命令列視窗不自動複製", t_passive_capture_skips_console),
+     ("選取：Excel 視窗不自動取字", t_passive_capture_skips_spreadsheet_class),
+     ("選取：依執行檔名辨識試算表", t_passive_capture_skips_spreadsheet_process),
+     ("選取：分辨拖曳與連點", t_click_tracker_reports_kind),
+     ("試算表：先顯示圖示、按下才取字", t_sheet_shows_icon_without_capturing),
+     ("試算表：解釋鍵也是按下才取字", t_sheet_explain_button_captures_first),
+     ("試算表：自動翻譯／朗讀模式不動作", t_sheet_auto_modes_do_nothing),
+     ("試算表：連點略過、拖曳只顯示圖示", t_sheet_routing_in_hotkey_action),
+     ("Word／PPT：雙擊與拖曳都先出圖示、不取字", t_word_double_click_shows_icon_without_capture),
+     ("辨識 Word／PowerPoint／WPS", t_office_doc_detection),
+     ("選取：檔案總管／桌面／對話框不自動取字", t_passive_capture_skips_file_manager),
+     ("選取：中文也顯示譯（中翻英）＋解釋", t_sel_target_language_shows_both_when_auto_swap),
+     ("選取：重新命名框照常反應", t_file_manager_rename_box_still_works),
      ("選取：略過過短過長", t_sel_skips_too_short_and_long),
      ("選取：略過非文字", t_sel_skips_non_text)])
 

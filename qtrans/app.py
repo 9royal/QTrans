@@ -62,15 +62,21 @@ class _CaptureTask(QRunnable):
     """在背景擷取選取文字，避免主執行緒被剪貼簿輪詢卡住。"""
 
     def __init__(self, action: str, signals: _CaptureSignals,
-                 pre_delay: float = 0.05, allow_clipboard: bool = True):
+                 pre_delay: float = 0.05, allow_clipboard: bool = True,
+                 explicit: bool = False):
         super().__init__()
         self.action, self.signals = action, signals
         self.pre_delay = pre_delay
         self.allow_clipboard = allow_clipboard
+        self.explicit = explicit
 
     def run(self) -> None:
         try:
-            if self.allow_clipboard:
+            if self.explicit:
+                # 使用者按了小圖示才取字（Office 類程式專用）：是他主動要的，
+                # 但沒抓到也不拿剪貼簿舊內容來頂。
+                text = capture.get_selection(pre_delay=self.pre_delay)
+            elif self.allow_clipboard:
                 text = capture.get_selection_or_clipboard(pre_delay=self.pre_delay)
             else:
                 # 自動偵測框選：不退回剪貼簿（沒抓到就是沒抓到），
@@ -143,6 +149,7 @@ class QTransApp(QObject):
         self.badge.clicked.connect(self._on_badge_clicked)
         self.badge.explain_clicked.connect(self._on_badge_explain)
         self._badge_text = ""
+        self._badge_pending = False   # 試算表：圖示已顯示、還沒取字
 
         self.main = MainWindow(self.cfg, self.history)
         self.main.translate_requested.connect(self._on_main_translate)
@@ -281,6 +288,19 @@ class QTransApp(QObject):
             self.start_snip(purpose="explain" if action == "explain_snip" else "translate")
             return
 
+        if action == "mouse_select_click":
+            # 雙擊／三擊選字。試算表裡連點儲存格只是移動、進入編輯，
+            # 不是選字；在那裡送 Ctrl+C 會和使用者的方向鍵疊成
+            # Ctrl+方向鍵，跳到資料末端。
+            if capture.foreground_is_spreadsheet():
+                self._debug_select("試算表裡的連點：略過")
+                return
+            action = "mouse_select"
+        if action == "mouse_select" and capture.foreground_defers_capture():
+            # Excel、Word、PowerPoint：先只顯示圖示，按下才取字
+            self._deferred_selection()
+            return
+
         if action == "mouse_select":
             sel = self.cfg.get("select_to_translate", {}) or {}
             delay = max(0.0, float(sel.get("pre_delay_ms", 180)) / 1000.0)
@@ -323,6 +343,16 @@ class QTransApp(QObject):
 
         if action == "mouse_select":
             self._handle_mouse_selection(text)
+            return
+
+        if action in ("badge_translate", "badge_explain"):
+            if not text:
+                return
+            self._badge_text = text
+            if action == "badge_translate":
+                self._translate_selection(text)
+            else:
+                self._on_badge_explain()
             return
 
         if action == "speak":
@@ -408,7 +438,11 @@ class QTransApp(QObject):
         explain_only = False
         if sel.get("skip_if_target_lang", True):
             if same_lang(guess_lang(text), self.cfg.get("target_lang", "zh-TW")):
-                if (mode == "icon" and can_explain
+                if mode == "icon" and self.cfg.get("auto_swap_target", True):
+                    # 有開「自動改譯為備用目標語言」時，按「譯」就是中翻英，
+                    # 兩個按鈕都有用。舊版只給 💡，使用者以為翻譯不見了。
+                    self._debug_select("→ 目標語言：譯（改譯備用語言）＋解釋")
+                elif (mode == "icon" and can_explain
                         and sel.get("offer_explain_for_target", True)):
                     explain_only = True
                     self._debug_select("→ 目標語言：只顯示解釋按鈕")
@@ -417,6 +451,7 @@ class QTransApp(QObject):
                     return
 
         self._debug_select(f"→ 執行：{mode}")
+        self._badge_pending = False
         self._badge_text = text
         if mode == "translate":
             self._translate_selection(text)
@@ -425,11 +460,46 @@ class QTransApp(QObject):
         else:
             self.badge.pop_at_cursor(translate=not explain_only, explain=can_explain)
 
+    def _deferred_selection(self) -> None:
+        """Office 類程式裡選了東西：先只顯示小圖示，不碰剪貼簿。
+
+        Excel、Word、PowerPoint 的複製貼上，要它們自己還擁有剪貼簿
+        （Excel 的虛線框還在跑）才保得住完整格式。放開滑鼠就去取字，
+        等於每選一次就把使用者剛複製的東西弄成「外部資料」，貼上時
+        格式與「保持來源格式」等選項全沒了。所以這裡只顯示圖示，
+        等使用者真的按了圖示才去取字。
+        """
+        sel = self.cfg.get("select_to_translate", {}) or {}
+        if not sel.get("enabled", False):
+            return
+        mode = (sel.get("mode", "icon") or "icon").lower()
+        if mode != "icon":
+            # 自動翻譯／朗讀得先取字，會弄掉 Excel 的複製狀態，在這裡不做。
+            self._debug_select("Office：只有小圖示模式可用，略過")
+            return
+        self._badge_text = ""
+        self._badge_pending = True
+        self._debug_select("Office：先顯示圖示，按下才取字")
+        self.badge.pop_at_cursor(translate=True,
+                                 explain=bool(explainmod.available(self.cfg)))
+
+    def _capture_for_badge(self, action: str) -> None:
+        self._badge_pending = False
+        QThreadPool.globalInstance().start(
+            _CaptureTask(action, self._capture_signals, pre_delay=0.05,
+                         allow_clipboard=False, explicit=True))
+
     def _on_badge_clicked(self) -> None:
+        if getattr(self, "_badge_pending", False):
+            self._capture_for_badge("badge_translate")
+            return
         if self._badge_text:
             self._translate_selection(self._badge_text)
 
     def _on_badge_explain(self) -> None:
+        if getattr(self, "_badge_pending", False):
+            self._capture_for_badge("badge_explain")
+            return
         if self._badge_text:
             self.popup.show_at_cursor()
             self._explain(self._badge_text, None, "",

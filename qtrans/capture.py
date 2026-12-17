@@ -63,6 +63,69 @@ if IS_WINDOWS:
         except Exception:
             return ""
 
+    _user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    _user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+    _k32p = ctypes.windll.kernel32
+    _k32p.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    _k32p.OpenProcess.restype = ctypes.c_void_p
+    _k32p.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+    _k32p.QueryFullProcessImageNameW.restype = ctypes.c_int
+    _k32p.CloseHandle.argtypes = [ctypes.c_void_p]
+    _k32p.CloseHandle.restype = ctypes.c_int
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    def _foreground_process() -> str:
+        """前景視窗所屬程式的執行檔名（小寫，例如 excel.exe）；查不到回傳空字串。"""
+        try:
+            hwnd = _user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            pid = ctypes.c_ulong(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return ""
+            h = _k32p.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.value)
+            if not h:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.c_ulong(len(buf))
+                if not _k32p.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return ""
+                return buf.value.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            finally:
+                _k32p.CloseHandle(h)
+        except Exception:
+            return ""
+
+    class _GUITHREADINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+                    ("hwndActive", ctypes.c_void_p), ("hwndFocus", ctypes.c_void_p),
+                    ("hwndCapture", ctypes.c_void_p), ("hwndMenuOwner", ctypes.c_void_p),
+                    ("hwndMoveSize", ctypes.c_void_p), ("hwndCaret", ctypes.c_void_p),
+                    ("rcCaret", ctypes.c_long * 4)]
+
+    _user32.GetGUIThreadInfo.argtypes = [ctypes.c_ulong, ctypes.POINTER(_GUITHREADINFO)]
+    _user32.GetGUIThreadInfo.restype = ctypes.c_int
+
+    def _focus_class() -> str:
+        """前景程式裡實際拿到鍵盤焦點的控制項類別（例如重新命名框是 Edit）。"""
+        try:
+            hwnd = _user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            tid = _user32.GetWindowThreadProcessId(hwnd, None)
+            info = _GUITHREADINFO()
+            info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+            if not _user32.GetGUIThreadInfo(tid, ctypes.byref(info)) or not info.hwndFocus:
+                return ""
+            buf = ctypes.create_unicode_buffer(256)
+            _user32.GetClassNameW(info.hwndFocus, buf, 256)
+            return buf.value or ""
+        except Exception:
+            return ""
+
     def _send_copy() -> None:
         _user32.keybd_event(VK_CONTROL, 0, 0, 0)
         _user32.keybd_event(VK_C, 0, 0, 0)
@@ -94,6 +157,12 @@ else:  # 非 Windows 的開發備援
         def _foreground_class() -> str:
             return ""
 
+        def _foreground_process() -> str:
+            return ""
+
+        def _focus_class() -> str:
+            return ""
+
     except Exception:  # pragma: no cover - 缺少 pynput 時不致讓程式起不來
         def _release_modifiers() -> None:
             pass
@@ -102,6 +171,12 @@ else:  # 非 Windows 的開發備援
             return False
 
         def _foreground_class() -> str:
+            return ""
+
+        def _foreground_process() -> str:
+            return ""
+
+        def _focus_class() -> str:
             return ""
 
         def _send_copy() -> None:
@@ -387,6 +462,82 @@ CONSOLE_CLASSES = frozenset({
 })
 
 
+# 試算表：點儲存格是「移動游標」而不是「選文字」，自動取字在這裡只有壞處：
+#   1. 連點儲存格會被當成雙擊選字，背景送出的 Ctrl 會和使用者正在按的
+#      方向鍵、Enter 疊在一起，變成 Ctrl+方向鍵 —— 一路跳到資料末端。
+#   2. Excel 的「複製 → 選目的地 → 貼上」靠的是 Excel 自己還擁有剪貼簿
+#      （虛線框還在跑）。自動取字只要動一下剪貼簿，Excel 就退出複製模式；
+#      即使把每種格式原樣放回去，貼上時也只剩外部資料，公式、格式、
+#      「保持來源格式」等貼上選項都會不見。這一點無法靠還原補救。
+# 所以在試算表裡完全不做自動取字；要翻譯儲存格內容，請用熱鍵。
+SPREADSHEET_CLASSES = frozenset({
+    "XLMAIN",                          # Microsoft Excel 主視窗
+})
+SPREADSHEET_PROCESSES = frozenset({
+    "excel.exe",                       # Microsoft Excel
+    "et.exe",                          # WPS 表格
+})
+
+
+# Word、PowerPoint 也一樣：它們把複製內容的完整格式留在自己手上，
+# 等貼上時才交出來。自動取字一碰剪貼簿，「保持來源格式」等貼上選項就沒了。
+# 和試算表不同的是，這裡雙擊／三擊確實是在選字，所以連點照樣顯示圖示，
+# 只是同樣要等使用者按下圖示才取字。
+OFFICE_DOC_CLASSES = frozenset({
+    "OpusApp",                         # Microsoft Word
+    "PPTFrameClass",                   # Microsoft PowerPoint
+})
+OFFICE_DOC_PROCESSES = frozenset({
+    "winword.exe",                     # Microsoft Word
+    "powerpnt.exe",                    # Microsoft PowerPoint
+    "wps.exe",                         # WPS 文字
+    "wpp.exe",                         # WPS 簡報
+})
+
+
+# 檔案總管、桌面、開啟／另存新檔對話框：雙擊是「開資料夾」，拖曳是「搬檔案」，
+# 都不是選字。舊版在這裡會被當成雙擊選字，背景送出的 Ctrl+C 把剛點開的
+# 資料夾複製進剪貼簿，蓋掉使用者複製或剪下的檔案；檔案的剪貼簿內容
+# 由檔案總管自己保管，就算整組格式放回去，「剪下」狀態也救不回來，
+# 於是多點幾層資料夾之後就貼不上了。
+FILE_MANAGER_CLASSES = frozenset({
+    "CabinetWClass",                   # 檔案總管視窗
+    "ExploreWClass",                   # 舊式檔案總管
+    "Progman", "WorkerW",              # 桌面
+    "#32770",                          # 開啟／另存新檔等系統對話框
+})
+FILE_MANAGER_PROCESSES = frozenset({
+    "explorer.exe",                    # 檔案總管、桌面、工作列
+})
+
+
+# 檔案總管裡唯一真的在選字的地方：重新命名框、網址列、檔名欄。
+# 它們是文字輸入框，焦點在這裡時照常反應。
+TEXT_INPUT_CLASSES = frozenset({"Edit", "RichEdit20W", "RICHEDIT50W"})
+
+
+def foreground_is_file_manager() -> bool:
+    if not (_foreground_class() in FILE_MANAGER_CLASSES
+            or _foreground_process() in FILE_MANAGER_PROCESSES):
+        return False
+    return _focus_class() not in TEXT_INPUT_CLASSES
+
+
+def foreground_is_spreadsheet() -> bool:
+    if _foreground_class() in SPREADSHEET_CLASSES:
+        return True
+    return _foreground_process() in SPREADSHEET_PROCESSES
+
+
+def foreground_defers_capture() -> bool:
+    """前景是否為「不可以自動取字、要等使用者按圖示」的 Office 類程式。"""
+    cls = _foreground_class()
+    if cls in SPREADSHEET_CLASSES or cls in OFFICE_DOC_CLASSES:
+        return True
+    proc = _foreground_process()
+    return proc in SPREADSHEET_PROCESSES or proc in OFFICE_DOC_PROCESSES
+
+
 def get_selection_passively(timeout: float = 0.7, pre_delay: float = 0.18) -> str:
     """自動偵測框選時專用的取字。
 
@@ -394,6 +545,10 @@ def get_selection_passively(timeout: float = 0.7, pre_delay: float = 0.18) -> st
     不強制鬆開修飾鍵、偵測到使用者在按鍵就放棄，以及在命令列視窗裡不動作。
     """
     if _foreground_class() in CONSOLE_CLASSES:
+        return ""
+    if foreground_is_file_manager():
+        return ""
+    if foreground_defers_capture():
         return ""
     try:
         return get_selection(timeout=timeout, restore=True, pre_delay=pre_delay,
