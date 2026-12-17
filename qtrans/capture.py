@@ -99,6 +99,33 @@ if IS_WINDOWS:
         except Exception:
             return ""
 
+    class _GUITHREADINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+                    ("hwndActive", ctypes.c_void_p), ("hwndFocus", ctypes.c_void_p),
+                    ("hwndCapture", ctypes.c_void_p), ("hwndMenuOwner", ctypes.c_void_p),
+                    ("hwndMoveSize", ctypes.c_void_p), ("hwndCaret", ctypes.c_void_p),
+                    ("rcCaret", ctypes.c_long * 4)]
+
+    _user32.GetGUIThreadInfo.argtypes = [ctypes.c_ulong, ctypes.POINTER(_GUITHREADINFO)]
+    _user32.GetGUIThreadInfo.restype = ctypes.c_int
+
+    def _focus_class() -> str:
+        """前景程式裡實際拿到鍵盤焦點的控制項類別（例如重新命名框是 Edit）。"""
+        try:
+            hwnd = _user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            tid = _user32.GetWindowThreadProcessId(hwnd, None)
+            info = _GUITHREADINFO()
+            info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+            if not _user32.GetGUIThreadInfo(tid, ctypes.byref(info)) or not info.hwndFocus:
+                return ""
+            buf = ctypes.create_unicode_buffer(256)
+            _user32.GetClassNameW(info.hwndFocus, buf, 256)
+            return buf.value or ""
+        except Exception:
+            return ""
+
     def _send_copy() -> None:
         _user32.keybd_event(VK_CONTROL, 0, 0, 0)
         _user32.keybd_event(VK_C, 0, 0, 0)
@@ -133,6 +160,9 @@ else:  # 非 Windows 的開發備援
         def _foreground_process() -> str:
             return ""
 
+        def _focus_class() -> str:
+            return ""
+
     except Exception:  # pragma: no cover - 缺少 pynput 時不致讓程式起不來
         def _release_modifiers() -> None:
             pass
@@ -144,6 +174,9 @@ else:  # 非 Windows 的開發備援
             return ""
 
         def _foreground_process() -> str:
+            return ""
+
+        def _focus_class() -> str:
             return ""
 
         def _send_copy() -> None:
@@ -478,10 +511,16 @@ FILE_MANAGER_PROCESSES = frozenset({
 })
 
 
+# 檔案總管裡唯一真的在選字的地方：重新命名框、網址列、檔名欄。
+# 它們是文字輸入框，焦點在這裡時照常反應。
+TEXT_INPUT_CLASSES = frozenset({"Edit", "RichEdit20W", "RICHEDIT50W"})
+
+
 def foreground_is_file_manager() -> bool:
-    if _foreground_class() in FILE_MANAGER_CLASSES:
-        return True
-    return _foreground_process() in FILE_MANAGER_PROCESSES
+    if not (_foreground_class() in FILE_MANAGER_CLASSES
+            or _foreground_process() in FILE_MANAGER_PROCESSES):
+        return False
+    return _focus_class() not in TEXT_INPUT_CLASSES
 
 
 def foreground_is_spreadsheet() -> bool:

@@ -1260,8 +1260,9 @@ def t_sel_translate_mode():
 
 
 def t_sel_skips_target_language():
-    """框選中文時不該跳出來吵（目標語言就是中文）。"""
-    app = _SelApp(_sel_cfg())
+    """框選中文時不該跳出來吵（目標語言就是中文、沒開自動改譯、沒有 AI 可解釋）。"""
+    cfg = _sel_cfg(); cfg["auto_swap_target"] = False
+    app = _SelApp(cfg)
     app._handle_mouse_selection("這是一段中文")
     assert not app.badged and not app.translated
 
@@ -1269,6 +1270,7 @@ def t_sel_skips_target_language():
 def t_sel_target_language_offers_explain():
     """有 AI 引擎時，框選中文改成只給「💡 解釋」，不再完全沒反應。"""
     cfg = _sel_cfg()
+    cfg["auto_swap_target"] = False
     cfg["engines"]["claude"]["api_key"] = "k"
     app = _SelApp(cfg)
     app._handle_mouse_selection("這是一段中文")
@@ -1281,6 +1283,7 @@ def t_sel_target_language_offers_explain():
 
 def t_sel_target_language_explain_can_be_disabled():
     cfg = _sel_cfg(offer_explain_for_target=False)
+    cfg["auto_swap_target"] = False
     cfg["engines"]["claude"]["api_key"] = "k"
     app = _SelApp(cfg)
     app._handle_mouse_selection("這是一段中文")
@@ -1290,6 +1293,7 @@ def t_sel_target_language_explain_can_be_disabled():
 def t_sel_groq_compatible_endpoint_can_explain():
     """OpenAI 相容端點（例如 Groq）有填網址和金鑰，就可以解釋文字。"""
     cfg = _sel_cfg()
+    cfg["auto_swap_target"] = False
     cfg["engines"]["openai"].update(base_url="https://api.groq.com/openai/v1",
                                     api_key="k", model="openai/gpt-oss-120b")
     app = _SelApp(cfg)
@@ -1514,6 +1518,8 @@ def t_passive_capture_skips_file_manager():
     old_cls, old_proc, old_copy = (capture._foreground_class,
                                    capture._foreground_process, capture._send_copy)
     capture._send_copy = lambda: sent.append(1)
+    old_focus = capture._focus_class
+    capture._focus_class = lambda: "DirectUIHWND"
     try:
         capture._foreground_process = lambda: ""
         for cls in ("CabinetWClass", "Progman", "WorkerW", "#32770"):
@@ -1529,6 +1535,32 @@ def t_passive_capture_skips_file_manager():
         capture._foreground_class = old_cls
         capture._foreground_process = old_proc
         capture._send_copy = old_copy
+        capture._focus_class = old_focus
+
+
+def t_sel_target_language_shows_both_when_auto_swap():
+    """開著「自動改譯為備用語言」時，選中文也要有「譯」（中翻英）和 💡。"""
+    cfg = _sel_cfg()
+    cfg["engines"]["claude"]["api_key"] = "k"
+    app = _SelApp(cfg)
+    app._handle_mouse_selection("這是一段中文")
+    assert app.badge_buttons[-1] == (True, True), app.badge_buttons
+
+
+def t_file_manager_rename_box_still_works():
+    """桌面／檔案總管的重新命名框是文字輸入框，選字照常反應。"""
+    olds = (capture._foreground_class, capture._foreground_process, capture._focus_class)
+    try:
+        capture._foreground_class = lambda: "WorkerW"
+        capture._foreground_process = lambda: "explorer.exe"
+        capture._focus_class = lambda: "Edit"
+        assert not capture.foreground_is_file_manager()
+        capture._focus_class = lambda: "SysListView32"
+        assert capture.foreground_is_file_manager()
+        capture._focus_class = lambda: "DirectUIHWND"
+        assert capture.foreground_is_file_manager()
+    finally:
+        capture._foreground_class, capture._foreground_process, capture._focus_class = olds
 
 
 def t_sel_skips_too_short_and_long():
@@ -1567,6 +1599,8 @@ run([("選取：關閉時無反應", t_sel_disabled_does_nothing),
      ("Word／PPT：雙擊與拖曳都先出圖示、不取字", t_word_double_click_shows_icon_without_capture),
      ("辨識 Word／PowerPoint／WPS", t_office_doc_detection),
      ("選取：檔案總管／桌面／對話框不自動取字", t_passive_capture_skips_file_manager),
+     ("選取：中文也顯示譯（中翻英）＋解釋", t_sel_target_language_shows_both_when_auto_swap),
+     ("選取：重新命名框照常反應", t_file_manager_rename_box_still_works),
      ("選取：略過過短過長", t_sel_skips_too_short_and_long),
      ("選取：略過非文字", t_sel_skips_non_text)])
 

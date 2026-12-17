@@ -438,7 +438,11 @@ class QTransApp(QObject):
         explain_only = False
         if sel.get("skip_if_target_lang", True):
             if same_lang(guess_lang(text), self.cfg.get("target_lang", "zh-TW")):
-                if (mode == "icon" and can_explain
+                if mode == "icon" and self.cfg.get("auto_swap_target", True):
+                    # 有開「自動改譯為備用目標語言」時，按「譯」就是中翻英，
+                    # 兩個按鈕都有用。舊版只給 💡，使用者以為翻譯不見了。
+                    self._debug_select("→ 目標語言：譯（改譯備用語言）＋解釋")
+                elif (mode == "icon" and can_explain
                         and sel.get("offer_explain_for_target", True)):
                     explain_only = True
                     self._debug_select("→ 目標語言：只顯示解釋按鈕")
