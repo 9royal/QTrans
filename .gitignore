@@ -10,9 +10,11 @@ config.json
 *.key
 .env
 
-# 診斷工具的輸出（含實際翻譯內容）
+# 診斷工具的輸出（含實際翻譯內容、剪貼簿內容、本機路徑）
 DIAGNOSTIC*.txt
 SELECT-DEBUG.txt
+CLIPBOARD-CHECK.txt
+GITHUB-LOG.txt
 select-debug.log
 *.log
 

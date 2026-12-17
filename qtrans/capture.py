@@ -108,6 +108,19 @@ else:  # 非 Windows 的開發備援
             raise RuntimeError("此平台缺少可用的按鍵模擬後端（請安裝 pynput）。")
 
 
+def decode_clipboard_text(data: bytes) -> str:
+    """把 CF_UNICODETEXT 的原始位元組解成字串。
+
+    剪貼簿的文字一定以 NUL 結尾，後面還可能跟著填充位元組，
+    所以不能把整塊直接解碼完就當答案。放在模組層級（而不是藏在
+    Windows 分支裡）是為了讓它在任何平台上都測得到。
+    """
+    try:
+        return data.decode("utf-16-le", "ignore").split("\x00", 1)[0]
+    except Exception:
+        return ""
+
+
 def _read_clipboard() -> str:
     try:
         return pyperclip.paste() or ""
@@ -120,6 +133,166 @@ def _write_clipboard(value: str) -> None:
         pyperclip.copy(value)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- 剪貼簿快照
+#
+# 借來的東西要原封不動還回去。pyperclip 只看得見純文字，所以舊版的
+# 「還原剪貼簿」其實是把使用者複製的內容降級成純文字 —— 從 Word 複製
+# 一段有格式的字、從 Excel 複製一片儲存格、複製一張圖，只要中間經過
+# 一次取字，貼出來就只剩光禿禿的字，或根本貼不出東西。
+#
+# 同一份複製內容在剪貼簿裡是以多種格式並存的（CF_UNICODETEXT、CF_HTML、
+# RTF、Excel 自己的二進位格式……），貼上的那一端挑它認得的來用。
+# 要真的還原，就得整組存下來、整組放回去。
+
+if IS_WINDOWS:
+    from ctypes import wintypes as _wt
+
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+
+    # 這些格式是 GDI 物件，或由來源程式自己負責繪製，不是一塊記憶體。
+    # GlobalLock 對它們沒有意義，硬要複製只會拿到垃圾。跳過它們的代價
+    # 是「複製的點陣圖還原不回來」，比起把整個剪貼簿弄壞要好得多。
+    _HANDLE_FORMATS = frozenset({
+        2,      # CF_BITMAP
+        3,      # CF_METAFILEPICT
+        9,      # CF_PALETTE
+        14,     # CF_ENHMETAFILE
+        0x80,   # CF_OWNERDISPLAY
+        0x82,   # CF_DSPBITMAP
+        0x83,   # CF_DSPMETAFILEPICT
+        0x8E,   # CF_DSPENHMETAFILE
+    })
+
+    # 剪貼簿裡可能躺著一張幾十 MB 的圖。全部照搬會讓每一次取字都多吃
+    # 這麼多記憶體，所以設個上限；超過就只留下放得進預算的格式
+    # （文字格式小，一定留得住）。
+    _SNAPSHOT_BUDGET = 24 * 1024 * 1024
+
+    _k32 = ctypes.windll.kernel32
+
+    # restype 一律明寫。不寫的話 ctypes 預設 c_int，64 位元的 handle
+    # 會被攔腰截成 32 位元 —— 這個坑在 hotkeys.py 已經踩過一次了。
+    _user32.OpenClipboard.argtypes = [_wt.HWND]
+    _user32.OpenClipboard.restype = _wt.BOOL
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = _wt.BOOL
+    _user32.EmptyClipboard.argtypes = []
+    _user32.EmptyClipboard.restype = _wt.BOOL
+    _user32.EnumClipboardFormats.argtypes = [_wt.UINT]
+    _user32.EnumClipboardFormats.restype = _wt.UINT
+    _user32.GetClipboardData.argtypes = [_wt.UINT]
+    _user32.GetClipboardData.restype = _wt.HANDLE
+    _user32.SetClipboardData.argtypes = [_wt.UINT, _wt.HANDLE]
+    _user32.SetClipboardData.restype = _wt.HANDLE
+
+    _k32.GlobalLock.argtypes = [_wt.HGLOBAL]
+    _k32.GlobalLock.restype = _wt.LPVOID
+    _k32.GlobalUnlock.argtypes = [_wt.HGLOBAL]
+    _k32.GlobalUnlock.restype = _wt.BOOL
+    _k32.GlobalSize.argtypes = [_wt.HGLOBAL]
+    _k32.GlobalSize.restype = ctypes.c_size_t
+    _k32.GlobalAlloc.argtypes = [_wt.UINT, ctypes.c_size_t]
+    _k32.GlobalAlloc.restype = _wt.HGLOBAL
+    _k32.GlobalFree.argtypes = [_wt.HGLOBAL]
+    _k32.GlobalFree.restype = _wt.HGLOBAL
+
+    def _open_clipboard(retries: int = 10, delay: float = 0.02) -> bool:
+        """剪貼簿同一時間只能被一個程式開著，搶不到就等一下再試。
+
+        Office 和剪貼簿管理工具會短暫佔用它，第一次失敗是常態，
+        不是錯誤。
+        """
+        for _ in range(retries):
+            if _user32.OpenClipboard(None):
+                return True
+            time.sleep(delay)
+        return False
+
+    def _clipboard_snapshot():
+        """把剪貼簿現有的每一種格式都存成 bytes。
+
+        回傳 [(格式代號, 內容), ...]；開不起來就回傳 None。
+        None 和空的 list 是兩回事：None 是「我沒看到裡面有什麼，
+        所以別亂動」，空 list 是「裡面確實是空的」。還原的做法不同。
+        """
+        if not _open_clipboard():
+            return None
+        try:
+            items = []
+            total = 0
+            fmt = _user32.EnumClipboardFormats(0)
+            while fmt:
+                if fmt not in _HANDLE_FORMATS:
+                    handle = _user32.GetClipboardData(fmt)
+                    # handle 可能是 NULL：那是「延遲呈現」的格式，
+                    # 來源程式要等到有人索取才生出內容。跳過。
+                    if handle:
+                        size = _k32.GlobalSize(handle)
+                        if size and total + size <= _SNAPSHOT_BUDGET:
+                            ptr = _k32.GlobalLock(handle)
+                            if ptr:
+                                try:
+                                    items.append((fmt, ctypes.string_at(ptr, size)))
+                                    total += size
+                                finally:
+                                    _k32.GlobalUnlock(handle)
+                fmt = _user32.EnumClipboardFormats(fmt)
+            return items
+        except Exception:
+            return None
+        finally:
+            _user32.CloseClipboard()
+
+    def _clipboard_restore(snapshot) -> bool:
+        """把快照整組放回剪貼簿。成功回傳 True。"""
+        if snapshot is None:
+            return False
+        if not _open_clipboard():
+            return False
+        try:
+            _user32.EmptyClipboard()
+            for fmt, data in snapshot:
+                buf = _k32.GlobalAlloc(GMEM_MOVEABLE, max(1, len(data)))
+                if not buf:
+                    continue
+                ptr = _k32.GlobalLock(buf)
+                if not ptr:
+                    _k32.GlobalFree(buf)
+                    continue
+                if data:
+                    ctypes.memmove(ptr, data, len(data))
+                _k32.GlobalUnlock(buf)
+                # SetClipboardData 成功之後，這塊記憶體的所有權就歸系統，
+                # 絕對不能再 free；只有失敗時才該自己收掉。
+                if not _user32.SetClipboardData(fmt, buf):
+                    _k32.GlobalFree(buf)
+            return True
+        except Exception:
+            return False
+        finally:
+            _user32.CloseClipboard()
+
+    def _text_from_snapshot(snapshot) -> str:
+        """從快照裡挖出純文字，省掉另外再開一次剪貼簿。"""
+        if not snapshot:
+            return ""
+        for fmt, data in snapshot:
+            if fmt == CF_UNICODETEXT:
+                return decode_clipboard_text(data)
+        return ""
+
+else:  # 非 Windows：沒有這套 API，退回純文字行為
+    def _clipboard_snapshot():
+        return None
+
+    def _clipboard_restore(snapshot) -> bool:
+        return False
+
+    def _text_from_snapshot(snapshot) -> str:
+        return ""
 
 
 class UserIsTyping(RuntimeError):
@@ -147,7 +320,16 @@ def get_selection(timeout: float = 0.7, restore: bool = True,
     if abort_if_typing and _any_modifier_down():
         raise UserIsTyping()
 
-    backup = _read_clipboard()
+    # 整組格式一起存。只存純文字的話，還原等於把使用者複製的
+    # 格式、公式、圖片全部抹掉。
+    snapshot = _clipboard_snapshot()
+    backup = _text_from_snapshot(snapshot) if snapshot is not None else _read_clipboard()
+
+    def _put_it_back() -> None:
+        # 全格式還原失敗時，至少把純文字放回去 —— 比留下哨兵字串好。
+        if not _clipboard_restore(snapshot):
+            _write_clipboard(backup)
+
     _write_clipboard(SENTINEL)
 
     if release_modifiers:
@@ -157,13 +339,13 @@ def get_selection(timeout: float = 0.7, restore: bool = True,
     # 等待期間使用者可能才開始按鍵（例如框選完隨即按 Ctrl+C）。
     # 這時插進去會毀掉他的輸入，所以還原剪貼簿後安靜退場。
     if abort_if_typing and _any_modifier_down():
-        _write_clipboard(backup)
+        _put_it_back()
         raise UserIsTyping()
 
     try:
         _send_copy()
     except Exception:
-        _write_clipboard(backup)
+        _put_it_back()
         raise
 
     text = ""
@@ -176,7 +358,7 @@ def get_selection(timeout: float = 0.7, restore: bool = True,
             break
 
     if restore:
-        _write_clipboard(backup)
+        _put_it_back()
     return text.strip()
 
 

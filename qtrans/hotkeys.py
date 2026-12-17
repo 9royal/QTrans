@@ -23,6 +23,29 @@ IS_WINDOWS = sys.platform == "win32"
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN = 0x0001, 0x0002, 0x0004, 0x0008
 MOD_NOREPEAT = 0x4000
 
+# 放開 Ctrl 之後，這一下還算不算「輕點」的門檻（秒）。
+MAX_TAP_HOLD = 0.4
+
+
+def is_ctrl_tap(held: float, other_input_since: bool,
+                max_hold: float = MAX_TAP_HOLD) -> bool:
+    """放開 Ctrl 時，判斷這一下是不是「輕點」。
+
+    這段邏輯抽到模組層級，是因為它曾經漏判而害使用者在 Excel 裡出事：
+    舊版只看「期間有沒有按過其他鍵」，而 Excel 最常用的複選是
+    「按住 Ctrl 用滑鼠點儲存格」—— 全程不碰鍵盤，鍵盤監聽什麼也沒看到，
+    放開 Ctrl 就被算成一次輕點。兩輪下來就誤觸發翻譯，程式送出 Ctrl+C，
+    打斷使用者正在做的複選。
+
+    不算輕點的情況有兩種，都代表使用者在拿 Ctrl 搭配別的東西做事：
+      ・期間有其他輸入（按鍵，或滑鼠按鍵）
+      ・按住太久：真要連按兩下的人每一下約 50–150 毫秒，
+        按住複選或按住 Ctrl 滾輪縮放都遠超過這個時間
+    """
+    if other_input_since:
+        return False
+    return held <= max_hold
+
 # 可用於熱鍵的按鍵 -> 虛擬鍵碼
 VK_TABLE: dict[str, int] = {ch: ord(ch) for ch in string.ascii_uppercase}
 VK_TABLE.update({str(d): 0x30 + d for d in range(10)})
@@ -145,6 +168,15 @@ if IS_WINDOWS:
     WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
     WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
     WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0201, 0x0202
+    # 左、右、中、側鍵的按下訊息。用來判斷「使用者正拿滑鼠做事」，
+    # 不含移動與滾輪：移動太頻繁，而按住 Ctrl 滾滑鼠（縮放）已經被
+    # 「按太久不算輕點」那一關擋掉了。
+    _MOUSE_BUTTON_MESSAGES = frozenset({
+        0x0201,  # WM_LBUTTONDOWN
+        0x0204,  # WM_RBUTTONDOWN
+        0x0207,  # WM_MBUTTONDOWN
+        0x020B,  # WM_XBUTTONDOWN
+    })
     VK_LCONTROL, VK_RCONTROL, VK_CONTROL = 0xA2, 0xA3, 0x11
     HC_ACTION = 0
 
@@ -231,6 +263,8 @@ if IS_WINDOWS:
             self._ctrl_down = False
             self._other_key_since_ctrl = False
             self._last_ctrl_tap = 0.0
+            self._ctrl_down_at = 0.0
+            self._max_tap_hold = MAX_TAP_HOLD
 
             # 選取即翻譯（滑鼠拖曳）的狀態機
             self._watch_mouse = False
@@ -303,11 +337,15 @@ if IS_WINDOWS:
                     self.failed.append(
                         f"連按兩下 Ctrl 的鍵盤監聽（錯誤碼 {ctypes.get_last_error()}）")
 
-            if self._watch_mouse:
+            # 選取即翻譯需要滑鼠監聽；雙擊 Ctrl 也需要，但只是為了知道
+            # 使用者有沒有在用滑鼠（見 _mouse_proc 的說明）。裝不上時，
+            # 只有選取即翻譯要回報失敗 —— 雙擊 Ctrl 少了這層仍然可用，
+            # 「按太久不算輕點」那一關已經擋掉大部分誤判。
+            if self._watch_mouse or self._double_ctrl:
                 self._mouse_hook_ref = HOOKPROC(self._mouse_proc)
                 self._mouse_hook = _install_hook(WH_MOUSE_LL, self._mouse_hook_ref)
-                self.mouse_hook_active = bool(self._mouse_hook)
-                if not self._mouse_hook:
+                self.mouse_hook_active = bool(self._mouse_hook) and self._watch_mouse
+                if not self._mouse_hook and self._watch_mouse:
                     self.failed.append(
                         f"選取即翻譯的滑鼠監聽（錯誤碼 {ctypes.get_last_error()}）")
 
@@ -343,6 +381,19 @@ if IS_WINDOWS:
             """
             try:
                 if n_code == HC_ACTION:
+                    # 任何滑鼠按鍵動作都代表「使用者正在用 Ctrl 搭配滑鼠做事」，
+                    # 不是要連按兩下 Ctrl。Excel 的複選（按住 Ctrl 點儲存格）
+                    # 全程不碰鍵盤，鍵盤監聽看不到，所以得由這裡來記一筆，
+                    # 否則放開 Ctrl 時會被誤算成一次輕點。
+                    if w_param in _MOUSE_BUTTON_MESSAGES:
+                        self._other_key_since_ctrl = True
+                        self._last_ctrl_tap = 0.0
+
+                    if not self._watch_mouse:
+                        # 只為了上面那件事而裝的監聽，不做框選判定。
+                        return _user32.CallNextHookEx(
+                            self._mouse_hook, n_code, w_param, l_param)
+
                     if w_param == WM_LBUTTONDOWN:
                         ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                         self._clicks.down(ms.pt.x, ms.pt.y)
@@ -367,12 +418,18 @@ if IS_WINDOWS:
                             if not self._ctrl_down:
                                 self._ctrl_down = True
                                 self._other_key_since_ctrl = False
+                                self._ctrl_down_at = time.time()
                         else:
                             self._other_key_since_ctrl = True
                     elif w_param in (WM_KEYUP, WM_SYSKEYUP) and is_ctrl:
                         self._ctrl_down = False
-                        if not self._other_key_since_ctrl:
-                            now = time.time()
+                        now = time.time()
+                        held = now - self._ctrl_down_at if self._ctrl_down_at else 0.0
+                        # 按太久的不算輕點：那是「按住 Ctrl 做事」，例如在
+                        # Excel 裡複選儲存格。這種時候使用者沒有要翻譯任何
+                        # 東西，插進去送 Ctrl+C 會打斷他的操作。
+                        if is_ctrl_tap(held, self._other_key_since_ctrl,
+                                       self._max_tap_hold):
                             if now - self._last_ctrl_tap <= self._interval:
                                 self._last_ctrl_tap = 0.0
                                 self._fire("double_ctrl")

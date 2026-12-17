@@ -2933,6 +2933,185 @@ run([("Claude／ChatGPT：預設值與金鑰加密", t_new_engine_defaults),
      ("解釋：熱鍵註冊且不重複", t_app_explain_hotkeys)])
 
 
+# ============================================================ Excel 誤觸發
+# 使用者回報：在 Excel 裡操作時會莫名跳到資料末端。
+# 原因是「按住 Ctrl 用滑鼠點選儲存格」—— Excel 最常用的複選方式 ——
+# 全程不碰鍵盤，所以舊版的「期間有沒有按過其他鍵」判斷不到，
+# 放開 Ctrl 就被算成一次輕點，兩輪就誤觸發翻譯並送出 Ctrl+C。
+
+from qtrans.hotkeys import is_ctrl_tap, MAX_TAP_HOLD
+
+
+def t_ctrl_tap_accepts_a_real_tap():
+    assert is_ctrl_tap(0.08, False), "正常輕點（80 毫秒）必須算數"
+    assert is_ctrl_tap(0.15, False), "稍慢的輕點也要算"
+
+
+def t_ctrl_tap_rejects_held_ctrl():
+    # Excel 複選：按住 Ctrl 點好幾下儲存格，一按就是好幾秒。
+    assert not is_ctrl_tap(0.8, False), "按住 0.8 秒不是輕點"
+    assert not is_ctrl_tap(3.0, False), "按住 3 秒更不是"
+
+
+def t_ctrl_tap_rejects_other_input():
+    # Ctrl+C、Ctrl+V，或按住 Ctrl 點滑鼠：期間有別的輸入就不算。
+    assert not is_ctrl_tap(0.05, True), "期間有其他輸入就不算，再快也一樣"
+
+
+def t_ctrl_tap_boundary_is_inclusive():
+    assert is_ctrl_tap(MAX_TAP_HOLD, False), "剛好在門檻上要算數"
+    assert not is_ctrl_tap(MAX_TAP_HOLD + 0.01, False), "超過一點就不算"
+
+
+def t_ctrl_tap_threshold_is_adjustable():
+    assert is_ctrl_tap(0.6, False, max_hold=1.0)
+    assert not is_ctrl_tap(0.6, False, max_hold=0.3)
+
+
+def t_mouse_activity_blocks_ctrl_tap():
+    """滑鼠按鍵必須記進「其他輸入」，否則 Excel 複選又會誤判。"""
+    import inspect
+    from qtrans import hotkeys as hk
+
+    src = inspect.getsource(hk)
+    assert "_MOUSE_BUTTON_MESSAGES" in src, "沒有定義要監看的滑鼠按鍵訊息"
+    proc = src.split("def _mouse_proc")[1].split("def ")[0]
+    assert "_other_key_since_ctrl = True" in proc, \
+        "_mouse_proc 沒有把滑鼠動作記成其他輸入"
+    assert "_last_ctrl_tap = 0.0" in proc, \
+        "_mouse_proc 應該同時作廢上一次累積的輕點"
+
+
+def t_double_ctrl_also_installs_mouse_hook():
+    """只開雙擊 Ctrl 時也要裝滑鼠監聽，否則看不到滑鼠點選。"""
+    import inspect
+    from qtrans import hotkeys as hk
+
+    run_src = inspect.getsource(hk).split("def _run")[1].split("def ")[0]
+    assert "self._watch_mouse or self._double_ctrl" in run_src, \
+        "雙擊 Ctrl 啟用時沒有一併裝上滑鼠監聽"
+    # 但失敗只該由選取即翻譯回報 —— 雙擊 Ctrl 少了它仍然可用。
+    assert "and self._watch_mouse" in run_src, \
+        "滑鼠監聽裝不上時，不該讓只用雙擊 Ctrl 的人看到錯誤"
+
+
+run([("Excel：正常輕點算數", t_ctrl_tap_accepts_a_real_tap),
+     ("Excel：按住 Ctrl 不算輕點", t_ctrl_tap_rejects_held_ctrl),
+     ("Excel：期間有其他輸入不算", t_ctrl_tap_rejects_other_input),
+     ("Excel：門檻邊界含等於", t_ctrl_tap_boundary_is_inclusive),
+     ("Excel：門檻可調整", t_ctrl_tap_threshold_is_adjustable),
+     ("Excel：滑鼠動作擋下輕點", t_mouse_activity_blocks_ctrl_tap),
+     ("Excel：雙擊 Ctrl 也裝滑鼠監聽", t_double_ctrl_also_installs_mouse_hook)])
+
+
+# ============================================================ 剪貼簿不可降級
+# 使用者回報：複製貼上後格式不見了。
+# 舊版用 pyperclip 備份還原剪貼簿，而 pyperclip 只看得見純文字 ——
+# 所以「還原」實際上是把使用者複製的 RTF、HTML、Excel 儲存格全部抹掉，
+# 只留下字。這是資料損毀，不是不方便。
+
+from qtrans.capture import decode_clipboard_text
+
+
+def t_clipboard_text_decodes_utf16():
+    assert decode_clipboard_text("Hello\x00".encode("utf-16-le")) == "Hello"
+
+
+def t_clipboard_text_handles_chinese():
+    assert decode_clipboard_text("光合作用\x00".encode("utf-16-le")) == "光合作用"
+
+
+def t_clipboard_text_stops_at_nul():
+    # GlobalSize 回報的長度常常大於實際字串，後面是填充位元組。
+    raw = "abc\x00".encode("utf-16-le") + b"\x00" * 16
+    assert decode_clipboard_text(raw) == "abc", "NUL 之後的填充必須丟掉"
+
+
+def t_clipboard_text_survives_garbage():
+    for bad in (b"", b"\x01", b"\xff\xfe\xff", b"\x00"):
+        decode_clipboard_text(bad)      # 不得拋例外
+
+
+def t_capture_snapshots_every_format():
+    """取字必須整組格式備份，不能只存純文字。"""
+    import inspect
+    from qtrans import capture as cap
+
+    src = inspect.getsource(cap)
+    assert "_clipboard_snapshot" in src and "_clipboard_restore" in src, \
+        "沒有全格式快照機制"
+
+    sel = src.split("def get_selection(")[1].split("\ndef ")[0]
+    assert "_clipboard_snapshot()" in sel, "get_selection 沒有做全格式快照"
+    assert "_clipboard_restore(snapshot)" in sel, \
+        "get_selection 沒有用全格式還原"
+    # 還原失敗時才降級成純文字，順序不能顛倒。
+    put_back = sel.split("def _put_it_back")[1].split("\n\n")[0]
+    assert put_back.index("_clipboard_restore") < put_back.index("_write_clipboard"), \
+        "必須先試全格式還原，失敗才退回純文字"
+
+
+def t_capture_skips_gdi_handle_formats():
+    """點陣圖之類的 GDI handle 不是記憶體區塊，硬複製會拿到垃圾。"""
+    import inspect
+    from qtrans import capture as cap
+
+    src = inspect.getsource(cap)
+    assert "_HANDLE_FORMATS" in src, "沒有排除 GDI handle 類格式"
+    for cf in ("2,", "3,", "9,", "14,"):      # BITMAP / METAFILEPICT / PALETTE / ENHMETAFILE
+        assert cf in src.split("_HANDLE_FORMATS")[1].split("})")[0], \
+            f"排除清單少了格式 {cf.rstrip(',')}"
+
+
+def t_capture_has_a_size_budget():
+    """剪貼簿裡可能有幾十 MB 的圖，不能無上限照搬。"""
+    import inspect
+    from qtrans import capture as cap
+
+    src = inspect.getsource(cap)
+    assert "_SNAPSHOT_BUDGET" in src, "全格式備份沒有設大小上限"
+    snap = src.split("def _clipboard_snapshot")[1].split("\n    def ")[0]
+    assert "_SNAPSHOT_BUDGET" in snap, "上限沒有真的用在快照迴圈裡"
+
+
+def t_capture_does_not_free_handed_over_memory():
+    """SetClipboardData 成功後所有權歸系統，再 free 會毀掉剪貼簿。"""
+    import inspect
+    from qtrans import capture as cap
+
+    src = inspect.getsource(cap)
+    restore = src.split("def _clipboard_restore")[1].split("\n    def ")[0]
+    assert "if not _user32.SetClipboardData(fmt, buf):" in restore, \
+        "沒有檢查 SetClipboardData 的結果"
+    after = restore.split("if not _user32.SetClipboardData(fmt, buf):")[1]
+    assert "GlobalFree" in after.split("\n")[1], \
+        "只有在 SetClipboardData 失敗時才該 GlobalFree"
+
+
+run([("剪貼簿：UTF-16 解碼", t_clipboard_text_decodes_utf16),
+     ("剪貼簿：中文解碼", t_clipboard_text_handles_chinese),
+     ("剪貼簿：NUL 之後的填充要丟掉", t_clipboard_text_stops_at_nul),
+     ("剪貼簿：壞資料不拋例外", t_clipboard_text_survives_garbage),
+     ("剪貼簿：整組格式一起備份", t_capture_snapshots_every_format),
+     ("剪貼簿：跳過 GDI handle 格式", t_capture_skips_gdi_handle_formats),
+     ("剪貼簿：備份有大小上限", t_capture_has_a_size_budget),
+     ("剪貼簿：交出去的記憶體不再釋放", t_capture_does_not_free_handed_over_memory)])
+
+
+# ---------------------------------------------------------------- 結果
+print(f"\n通過 {len(PASS)} 項，失敗 {len(FAIL)} 項\n")
+for name in PASS:
+    print(f"  ✓ {name}")
+if FAIL:
+    print()
+    for name, msg, tb in FAIL:
+        print(f"  ✗ {name}\n      {msg}")
+    print("\n" + "=" * 62)
+    for name, msg, tb in FAIL:
+        print(f"\n--- {name} ---\n{tb}")
+sys.exit(1 if FAIL else 0)
+
+
 # ---------------------------------------------------------------- 結果
 print(f"\n通過 {len(PASS)} 項，失敗 {len(FAIL)} 項\n")
 for name in PASS:
