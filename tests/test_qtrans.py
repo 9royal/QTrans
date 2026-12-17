@@ -1398,7 +1398,7 @@ class _SheetApp(_SelApp):
             pass
 
     popup = _Popup()
-    _spreadsheet_selection = appmod.QTransApp._spreadsheet_selection
+    _deferred_selection = appmod.QTransApp._deferred_selection
     _on_badge_clicked = appmod.QTransApp._on_badge_clicked
     _on_badge_explain = appmod.QTransApp._on_badge_explain
 
@@ -1406,7 +1406,7 @@ class _SheetApp(_SelApp):
 def t_sheet_shows_icon_without_capturing():
     """Excel 拖曳選範圍：只顯示圖示、不取字；按了圖示才取字。"""
     app = _SheetApp(_sel_cfg())
-    app._spreadsheet_selection()
+    app._deferred_selection()
     assert app.badged == [""], "試算表裡沒有顯示小圖示"
     assert app._badge_pending
     assert not app.captures, "還沒按圖示就去取字了"
@@ -1417,7 +1417,7 @@ def t_sheet_shows_icon_without_capturing():
 
 def t_sheet_explain_button_captures_first():
     app = _SheetApp(_sel_cfg())
-    app._spreadsheet_selection()
+    app._deferred_selection()
     app._on_badge_explain()
     assert app.captures == ["badge_explain"]
     assert not app.explained
@@ -1427,7 +1427,7 @@ def t_sheet_auto_modes_do_nothing():
     for mode in ("translate", "speak"):
         cfg = _sel_cfg(); cfg["select_to_translate"]["mode"] = mode
         app = _SheetApp(cfg)
-        app._spreadsheet_selection()
+        app._deferred_selection()
         assert not app.badged and not app.captures and not app.translated
 
 
@@ -1438,10 +1438,12 @@ def t_sheet_routing_in_hotkey_action():
     class A:
         cfg = _sel_cfg()
         def _debug_select(self, m): calls.append(("debug", m))
-        def _spreadsheet_selection(self): calls.append(("sheet",))
+        def _deferred_selection(self): calls.append(("sheet",))
         def start_snip(self, **k): calls.append(("snip",))
     old = capture.foreground_is_spreadsheet
     capture.foreground_is_spreadsheet = lambda: True
+    old_def = capture.foreground_defers_capture
+    capture.foreground_defers_capture = lambda: True
     old_pool = appmod.QThreadPool
     class _Pool:
         @staticmethod
@@ -1455,7 +1457,55 @@ def t_sheet_routing_in_hotkey_action():
         assert ("sheet",) in calls
     finally:
         capture.foreground_is_spreadsheet = old
+        capture.foreground_defers_capture = old_def
         appmod.QThreadPool = old_pool
+
+
+def t_word_double_click_shows_icon_without_capture():
+    """Word／PowerPoint：雙擊選字照樣出圖示，但不在背景取字。"""
+    calls = []
+
+    class A:
+        cfg = _sel_cfg()
+        def _debug_select(self, m): calls.append(("debug", m))
+        def _deferred_selection(self): calls.append(("deferred",))
+    olds = (capture.foreground_is_spreadsheet, capture.foreground_defers_capture,
+            appmod.QThreadPool)
+    capture.foreground_is_spreadsheet = lambda: False
+    capture.foreground_defers_capture = lambda: True
+    class _Pool:
+        @staticmethod
+        def globalInstance():
+            raise AssertionError("Word 裡不該在背景取字")
+    appmod.QThreadPool = _Pool
+    try:
+        appmod.QTransApp._on_hotkey_action(A(), "mouse_select_click")
+        appmod.QTransApp._on_hotkey_action(A(), "mouse_select")
+        assert calls.count(("deferred",)) == 2
+    finally:
+        (capture.foreground_is_spreadsheet, capture.foreground_defers_capture,
+         appmod.QThreadPool) = olds
+
+
+def t_office_doc_detection():
+    old_cls, old_proc = capture._foreground_class, capture._foreground_process
+    try:
+        capture._foreground_process = lambda: ""
+        for cls in ("OpusApp", "PPTFrameClass", "XLMAIN"):
+            capture._foreground_class = lambda c=cls: c
+            assert capture.foreground_defers_capture(), cls
+        capture._foreground_class = lambda: "Chrome_WidgetWin_1"
+        for exe in ("winword.exe", "powerpnt.exe", "wps.exe", "wpp.exe", "et.exe"):
+            capture._foreground_process = lambda e=exe: e
+            assert capture.foreground_defers_capture(), exe
+        capture._foreground_process = lambda: "chrome.exe"
+        assert not capture.foreground_defers_capture()
+        # Word 不是試算表：連點不該被略過
+        capture._foreground_class = lambda: "OpusApp"
+        capture._foreground_process = lambda: "winword.exe"
+        assert not capture.foreground_is_spreadsheet()
+    finally:
+        capture._foreground_class, capture._foreground_process = old_cls, old_proc
 
 
 def t_sel_skips_too_short_and_long():
@@ -1491,6 +1541,8 @@ run([("選取：關閉時無反應", t_sel_disabled_does_nothing),
      ("試算表：解釋鍵也是按下才取字", t_sheet_explain_button_captures_first),
      ("試算表：自動翻譯／朗讀模式不動作", t_sheet_auto_modes_do_nothing),
      ("試算表：連點略過、拖曳只顯示圖示", t_sheet_routing_in_hotkey_action),
+     ("Word／PPT：雙擊與拖曳都先出圖示、不取字", t_word_double_click_shows_icon_without_capture),
+     ("辨識 Word／PowerPoint／WPS", t_office_doc_detection),
      ("選取：略過過短過長", t_sel_skips_too_short_and_long),
      ("選取：略過非文字", t_sel_skips_non_text)])
 

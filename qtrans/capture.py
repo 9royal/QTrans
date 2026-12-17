@@ -446,10 +446,35 @@ SPREADSHEET_PROCESSES = frozenset({
 })
 
 
+# Word、PowerPoint 也一樣：它們把複製內容的完整格式留在自己手上，
+# 等貼上時才交出來。自動取字一碰剪貼簿，「保持來源格式」等貼上選項就沒了。
+# 和試算表不同的是，這裡雙擊／三擊確實是在選字，所以連點照樣顯示圖示，
+# 只是同樣要等使用者按下圖示才取字。
+OFFICE_DOC_CLASSES = frozenset({
+    "OpusApp",                         # Microsoft Word
+    "PPTFrameClass",                   # Microsoft PowerPoint
+})
+OFFICE_DOC_PROCESSES = frozenset({
+    "winword.exe",                     # Microsoft Word
+    "powerpnt.exe",                    # Microsoft PowerPoint
+    "wps.exe",                         # WPS 文字
+    "wpp.exe",                         # WPS 簡報
+})
+
+
 def foreground_is_spreadsheet() -> bool:
     if _foreground_class() in SPREADSHEET_CLASSES:
         return True
     return _foreground_process() in SPREADSHEET_PROCESSES
+
+
+def foreground_defers_capture() -> bool:
+    """前景是否為「不可以自動取字、要等使用者按圖示」的 Office 類程式。"""
+    cls = _foreground_class()
+    if cls in SPREADSHEET_CLASSES or cls in OFFICE_DOC_CLASSES:
+        return True
+    proc = _foreground_process()
+    return proc in SPREADSHEET_PROCESSES or proc in OFFICE_DOC_PROCESSES
 
 
 def get_selection_passively(timeout: float = 0.7, pre_delay: float = 0.18) -> str:
@@ -460,7 +485,7 @@ def get_selection_passively(timeout: float = 0.7, pre_delay: float = 0.18) -> st
     """
     if _foreground_class() in CONSOLE_CLASSES:
         return ""
-    if foreground_is_spreadsheet():
+    if foreground_defers_capture():
         return ""
     try:
         return get_selection(timeout=timeout, restore=True, pre_delay=pre_delay,

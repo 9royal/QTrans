@@ -73,7 +73,7 @@ class _CaptureTask(QRunnable):
     def run(self) -> None:
         try:
             if self.explicit:
-                # 使用者按了小圖示才取字（試算表專用）：是他主動要的，
+                # 使用者按了小圖示才取字（Office 類程式專用）：是他主動要的，
                 # 但沒抓到也不拿剪貼簿舊內容來頂。
                 text = capture.get_selection(pre_delay=self.pre_delay)
             elif self.allow_clipboard:
@@ -296,8 +296,9 @@ class QTransApp(QObject):
                 self._debug_select("試算表裡的連點：略過")
                 return
             action = "mouse_select"
-        elif action == "mouse_select" and capture.foreground_is_spreadsheet():
-            self._spreadsheet_selection()
+        if action == "mouse_select" and capture.foreground_defers_capture():
+            # Excel、Word、PowerPoint：先只顯示圖示，按下才取字
+            self._deferred_selection()
             return
 
         if action == "mouse_select":
@@ -455,13 +456,14 @@ class QTransApp(QObject):
         else:
             self.badge.pop_at_cursor(translate=not explain_only, explain=can_explain)
 
-    def _spreadsheet_selection(self) -> None:
-        """試算表裡拖曳選了範圍：先只顯示小圖示，不碰剪貼簿。
+    def _deferred_selection(self) -> None:
+        """Office 類程式裡選了東西：先只顯示小圖示，不碰剪貼簿。
 
-        Excel 的「複製 → 選目的地 → 貼上」要 Excel 自己還擁有剪貼簿
-        （虛線框還在跑）。放開滑鼠就去取字，等於每選一次範圍就把使用者
-        剛複製的東西弄成「外部資料」，貼上時格式與貼上選項全沒了。
-        所以這裡只顯示圖示，等使用者真的按了圖示才去取字。
+        Excel、Word、PowerPoint 的複製貼上，要它們自己還擁有剪貼簿
+        （Excel 的虛線框還在跑）才保得住完整格式。放開滑鼠就去取字，
+        等於每選一次就把使用者剛複製的東西弄成「外部資料」，貼上時
+        格式與「保持來源格式」等選項全沒了。所以這裡只顯示圖示，
+        等使用者真的按了圖示才去取字。
         """
         sel = self.cfg.get("select_to_translate", {}) or {}
         if not sel.get("enabled", False):
@@ -469,11 +471,11 @@ class QTransApp(QObject):
         mode = (sel.get("mode", "icon") or "icon").lower()
         if mode != "icon":
             # 自動翻譯／朗讀得先取字，會弄掉 Excel 的複製狀態，在這裡不做。
-            self._debug_select("試算表：只有小圖示模式可用，略過")
+            self._debug_select("Office：只有小圖示模式可用，略過")
             return
         self._badge_text = ""
         self._badge_pending = True
-        self._debug_select("試算表：先顯示圖示，按下才取字")
+        self._debug_select("Office：先顯示圖示，按下才取字")
         self.badge.pop_at_cursor(translate=True,
                                  explain=bool(explainmod.available(self.cfg)))
 
