@@ -1372,6 +1372,92 @@ def t_passive_capture_skips_spreadsheet_process():
         capture._send_copy = old_copy
 
 
+def t_click_tracker_reports_kind():
+    ct = hotkeys.ClickTracker()
+    ct.down(0, 0); assert ct.up(50, 0, 10.0); assert ct.last_kind == "drag"
+    ct.down(0, 0); ct.up(0, 0, 20.0)
+    ct.down(0, 0); assert ct.up(0, 0, 20.1); assert ct.last_kind == "multi"
+
+
+class _SheetApp(_SelApp):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self._badge_pending = False
+        self.captures = []
+        self.explained = []
+
+    def _capture_for_badge(self, action):
+        self._badge_pending = False
+        self.captures.append(action)
+
+    def _explain(self, text, *a, **k):
+        self.explained.append(text)
+
+    class _Popup:
+        def show_at_cursor(self):
+            pass
+
+    popup = _Popup()
+    _spreadsheet_selection = appmod.QTransApp._spreadsheet_selection
+    _on_badge_clicked = appmod.QTransApp._on_badge_clicked
+    _on_badge_explain = appmod.QTransApp._on_badge_explain
+
+
+def t_sheet_shows_icon_without_capturing():
+    """Excel 拖曳選範圍：只顯示圖示、不取字；按了圖示才取字。"""
+    app = _SheetApp(_sel_cfg())
+    app._spreadsheet_selection()
+    assert app.badged == [""], "試算表裡沒有顯示小圖示"
+    assert app._badge_pending
+    assert not app.captures, "還沒按圖示就去取字了"
+    app._on_badge_clicked()
+    assert app.captures == ["badge_translate"]
+    assert not app._badge_pending
+
+
+def t_sheet_explain_button_captures_first():
+    app = _SheetApp(_sel_cfg())
+    app._spreadsheet_selection()
+    app._on_badge_explain()
+    assert app.captures == ["badge_explain"]
+    assert not app.explained
+
+
+def t_sheet_auto_modes_do_nothing():
+    for mode in ("translate", "speak"):
+        cfg = _sel_cfg(); cfg["select_to_translate"]["mode"] = mode
+        app = _SheetApp(cfg)
+        app._spreadsheet_selection()
+        assert not app.badged and not app.captures and not app.translated
+
+
+def t_sheet_routing_in_hotkey_action():
+    """試算表：連點略過；拖曳只顯示圖示，都不排入背景取字。"""
+    calls = []
+
+    class A:
+        cfg = _sel_cfg()
+        def _debug_select(self, m): calls.append(("debug", m))
+        def _spreadsheet_selection(self): calls.append(("sheet",))
+        def start_snip(self, **k): calls.append(("snip",))
+    old = capture.foreground_is_spreadsheet
+    capture.foreground_is_spreadsheet = lambda: True
+    old_pool = appmod.QThreadPool
+    class _Pool:
+        @staticmethod
+        def globalInstance():
+            raise AssertionError("試算表裡不該排入背景取字")
+    appmod.QThreadPool = _Pool
+    try:
+        appmod.QTransApp._on_hotkey_action(A(), "mouse_select_click")
+        assert ("sheet",) not in calls
+        appmod.QTransApp._on_hotkey_action(A(), "mouse_select")
+        assert ("sheet",) in calls
+    finally:
+        capture.foreground_is_spreadsheet = old
+        appmod.QThreadPool = old_pool
+
+
 def t_sel_skips_too_short_and_long():
     app = _SelApp(_sel_cfg())
     app._handle_mouse_selection("a")
@@ -1400,6 +1486,11 @@ run([("選取：關閉時無反應", t_sel_disabled_does_nothing),
      ("選取：命令列視窗不自動複製", t_passive_capture_skips_console),
      ("選取：Excel 視窗不自動取字", t_passive_capture_skips_spreadsheet_class),
      ("選取：依執行檔名辨識試算表", t_passive_capture_skips_spreadsheet_process),
+     ("選取：分辨拖曳與連點", t_click_tracker_reports_kind),
+     ("試算表：先顯示圖示、按下才取字", t_sheet_shows_icon_without_capturing),
+     ("試算表：解釋鍵也是按下才取字", t_sheet_explain_button_captures_first),
+     ("試算表：自動翻譯／朗讀模式不動作", t_sheet_auto_modes_do_nothing),
+     ("試算表：連點略過、拖曳只顯示圖示", t_sheet_routing_in_hotkey_action),
      ("選取：略過過短過長", t_sel_skips_too_short_and_long),
      ("選取：略過非文字", t_sel_skips_non_text)])
 

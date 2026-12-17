@@ -115,6 +115,9 @@ class ClickTracker:
         self._last_click: tuple[int, int, float] | None = None
         self._clicks = 0
         self._last_fire = -1e9
+        # 最近一次觸發是「drag」（拖曳）還是「multi」（連點）。
+        # 試算表裡連點儲存格只是在移動，不能當成選字。
+        self.last_kind = ""
 
     def down(self, x: int, y: int) -> None:
         self._down = (x, y)
@@ -128,6 +131,7 @@ class ClickTracker:
         if max(abs(x - x0), abs(y - y0)) >= self.min_drag:
             self._clicks = 0
             self._last_click = None
+            self.last_kind = "drag"
             return self._fire(now)
 
         # 單純點一下：看看是不是連點
@@ -141,6 +145,7 @@ class ClickTracker:
             self._clicks = 1
         self._last_click = (x, y, now)
         if self._clicks >= 2:
+            self.last_kind = "multi"
             return self._fire(now, continuation=self._clicks > 2)
         return False
 
@@ -400,7 +405,9 @@ if IS_WINDOWS:
                     elif w_param == WM_LBUTTONUP:
                         ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                         if self._clicks.up(ms.pt.x, ms.pt.y, time.time()):
-                            self._fire("mouse_select")
+                            self._fire("mouse_select_click"
+                                       if self._clicks.last_kind == "multi"
+                                       else "mouse_select")
             except Exception:
                 pass
             return _user32.CallNextHookEx(self._mouse_hook, n_code, w_param, l_param)
