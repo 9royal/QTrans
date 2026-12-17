@@ -63,6 +63,42 @@ if IS_WINDOWS:
         except Exception:
             return ""
 
+    _user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    _user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+    _k32p = ctypes.windll.kernel32
+    _k32p.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    _k32p.OpenProcess.restype = ctypes.c_void_p
+    _k32p.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+    _k32p.QueryFullProcessImageNameW.restype = ctypes.c_int
+    _k32p.CloseHandle.argtypes = [ctypes.c_void_p]
+    _k32p.CloseHandle.restype = ctypes.c_int
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    def _foreground_process() -> str:
+        """前景視窗所屬程式的執行檔名（小寫，例如 excel.exe）；查不到回傳空字串。"""
+        try:
+            hwnd = _user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            pid = ctypes.c_ulong(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return ""
+            h = _k32p.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.value)
+            if not h:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.c_ulong(len(buf))
+                if not _k32p.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return ""
+                return buf.value.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            finally:
+                _k32p.CloseHandle(h)
+        except Exception:
+            return ""
+
     def _send_copy() -> None:
         _user32.keybd_event(VK_CONTROL, 0, 0, 0)
         _user32.keybd_event(VK_C, 0, 0, 0)
@@ -94,6 +130,9 @@ else:  # 非 Windows 的開發備援
         def _foreground_class() -> str:
             return ""
 
+        def _foreground_process() -> str:
+            return ""
+
     except Exception:  # pragma: no cover - 缺少 pynput 時不致讓程式起不來
         def _release_modifiers() -> None:
             pass
@@ -102,6 +141,9 @@ else:  # 非 Windows 的開發備援
             return False
 
         def _foreground_class() -> str:
+            return ""
+
+        def _foreground_process() -> str:
             return ""
 
         def _send_copy() -> None:
@@ -387,6 +429,29 @@ CONSOLE_CLASSES = frozenset({
 })
 
 
+# 試算表：點儲存格是「移動游標」而不是「選文字」，自動取字在這裡只有壞處：
+#   1. 連點儲存格會被當成雙擊選字，背景送出的 Ctrl 會和使用者正在按的
+#      方向鍵、Enter 疊在一起，變成 Ctrl+方向鍵 —— 一路跳到資料末端。
+#   2. Excel 的「複製 → 選目的地 → 貼上」靠的是 Excel 自己還擁有剪貼簿
+#      （虛線框還在跑）。自動取字只要動一下剪貼簿，Excel 就退出複製模式；
+#      即使把每種格式原樣放回去，貼上時也只剩外部資料，公式、格式、
+#      「保持來源格式」等貼上選項都會不見。這一點無法靠還原補救。
+# 所以在試算表裡完全不做自動取字；要翻譯儲存格內容，請用熱鍵。
+SPREADSHEET_CLASSES = frozenset({
+    "XLMAIN",                          # Microsoft Excel 主視窗
+})
+SPREADSHEET_PROCESSES = frozenset({
+    "excel.exe",                       # Microsoft Excel
+    "et.exe",                          # WPS 表格
+})
+
+
+def foreground_is_spreadsheet() -> bool:
+    if _foreground_class() in SPREADSHEET_CLASSES:
+        return True
+    return _foreground_process() in SPREADSHEET_PROCESSES
+
+
 def get_selection_passively(timeout: float = 0.7, pre_delay: float = 0.18) -> str:
     """自動偵測框選時專用的取字。
 
@@ -394,6 +459,8 @@ def get_selection_passively(timeout: float = 0.7, pre_delay: float = 0.18) -> st
     不強制鬆開修飾鍵、偵測到使用者在按鍵就放棄，以及在命令列視窗裡不動作。
     """
     if _foreground_class() in CONSOLE_CLASSES:
+        return ""
+    if foreground_is_spreadsheet():
         return ""
     try:
         return get_selection(timeout=timeout, restore=True, pre_delay=pre_delay,

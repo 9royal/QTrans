@@ -1338,6 +1338,40 @@ def t_passive_capture_skips_console(monkey=None):
         capture._foreground_class = old
 
 
+def t_passive_capture_skips_spreadsheet_class():
+    """Excel 裡連點儲存格不可以觸發自動取字（會跳到資料末端、弄掉複製模式）。"""
+    sent = []
+    old_cls, old_copy = capture._foreground_class, capture._send_copy
+    capture._foreground_class = lambda: "XLMAIN"
+    capture._send_copy = lambda: sent.append(1)
+    try:
+        assert capture.get_selection_passively() == ""
+        assert not sent, "在 Excel 裡仍送出了 Ctrl+C"
+    finally:
+        capture._foreground_class, capture._send_copy = old_cls, old_copy
+
+
+def t_passive_capture_skips_spreadsheet_process():
+    """視窗類別認不出來時（例如 WPS 表格），改看執行檔名。"""
+    sent = []
+    old_cls, old_proc, old_copy = (capture._foreground_class,
+                                   capture._foreground_process, capture._send_copy)
+    capture._foreground_class = lambda: "SomethingElse"
+    capture._send_copy = lambda: sent.append(1)
+    try:
+        for exe in ("excel.exe", "et.exe"):
+            capture._foreground_process = lambda exe=exe: exe
+            assert capture.foreground_is_spreadsheet()
+            assert capture.get_selection_passively() == ""
+        assert not sent
+        capture._foreground_process = lambda: "winword.exe"
+        assert not capture.foreground_is_spreadsheet()
+    finally:
+        capture._foreground_class = old_cls
+        capture._foreground_process = old_proc
+        capture._send_copy = old_copy
+
+
 def t_sel_skips_too_short_and_long():
     app = _SelApp(_sel_cfg())
     app._handle_mouse_selection("a")
@@ -1364,6 +1398,8 @@ run([("選取：關閉時無反應", t_sel_disabled_does_nothing),
      ("選取：雙擊、三擊也算選取", t_click_tracker_drag_and_double_click),
      ("選取：雙擊偵測可關閉", t_click_tracker_double_click_can_be_disabled),
      ("選取：命令列視窗不自動複製", t_passive_capture_skips_console),
+     ("選取：Excel 視窗不自動取字", t_passive_capture_skips_spreadsheet_class),
+     ("選取：依執行檔名辨識試算表", t_passive_capture_skips_spreadsheet_process),
      ("選取：略過過短過長", t_sel_skips_too_short_and_long),
      ("選取：略過非文字", t_sel_skips_non_text)])
 
