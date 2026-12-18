@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 
 import pyperclip
@@ -321,29 +322,75 @@ if IS_WINDOWS:
         finally:
             _user32.CloseClipboard()
 
+    _user32.RegisterClipboardFormatW.argtypes = [_wt.LPCWSTR]
+    _user32.RegisterClipboardFormatW.restype = _wt.UINT
+
+    def _register(name: str) -> int:
+        try:
+            return int(_user32.RegisterClipboardFormatW(name))
+        except Exception:
+            return 0
+
+    # 告訴 Windows「這次寫入不是使用者的複製」：不進 Win+V 剪貼簿歷程記錄、
+    # 不同步到雲端剪貼簿、剪貼簿管理工具也略過。不加的話，每選一次字，
+    # 歷程記錄就多出一筆空白（哨兵）和一筆重複的舊內容。
+    _CF_EXCLUDE = _register("ExcludeClipboardContentFromMonitorProcessing")
+    _CF_NO_HISTORY = _register("CanIncludeInClipboardHistory")
+    _CF_NO_CLOUD = _register("CanUploadToCloudClipboard")
+    _PRIVATE_MARKS = tuple(
+        (fmt, data) for fmt, data in (
+            (_CF_EXCLUDE, b"\x00"),
+            (_CF_NO_HISTORY, (0).to_bytes(4, "little")),
+            (_CF_NO_CLOUD, (0).to_bytes(4, "little")),
+        ) if fmt)
+
+    def _set_items(items) -> None:
+        """在已開啟的剪貼簿裡寫入 [(格式, bytes), ...]。"""
+        for fmt, data in items:
+            buf = _k32.GlobalAlloc(GMEM_MOVEABLE, max(1, len(data)))
+            if not buf:
+                continue
+            ptr = _k32.GlobalLock(buf)
+            if not ptr:
+                _k32.GlobalFree(buf)
+                continue
+            if data:
+                ctypes.memmove(ptr, data, len(data))
+            _k32.GlobalUnlock(buf)
+            # SetClipboardData 成功之後，這塊記憶體的所有權就歸系統，
+            # 絕對不能再 free；只有失敗時才該自己收掉。
+            if not _user32.SetClipboardData(fmt, buf):
+                _k32.GlobalFree(buf)
+
+    def _write_sentinel() -> bool:
+        """寫入哨兵字串，並標記成「不進歷程記錄」。"""
+        if not _open_clipboard():
+            return False
+        try:
+            _user32.EmptyClipboard()
+            _set_items([(CF_UNICODETEXT, (SENTINEL + "\x00").encode("utf-16-le"))]
+                       + list(_PRIVATE_MARKS))
+            return True
+        except Exception:
+            return False
+        finally:
+            _user32.CloseClipboard()
+
     def _clipboard_restore(snapshot) -> bool:
-        """把快照整組放回剪貼簿。成功回傳 True。"""
+        """把快照整組放回剪貼簿。成功回傳 True。
+
+        放回去的是使用者原本就複製過的東西，歷程記錄裡早已有一筆，
+        所以同樣加上「不進歷程記錄」的標記，免得重複。
+        """
         if snapshot is None:
             return False
         if not _open_clipboard():
             return False
         try:
             _user32.EmptyClipboard()
-            for fmt, data in snapshot:
-                buf = _k32.GlobalAlloc(GMEM_MOVEABLE, max(1, len(data)))
-                if not buf:
-                    continue
-                ptr = _k32.GlobalLock(buf)
-                if not ptr:
-                    _k32.GlobalFree(buf)
-                    continue
-                if data:
-                    ctypes.memmove(ptr, data, len(data))
-                _k32.GlobalUnlock(buf)
-                # SetClipboardData 成功之後，這塊記憶體的所有權就歸系統，
-                # 絕對不能再 free；只有失敗時才該自己收掉。
-                if not _user32.SetClipboardData(fmt, buf):
-                    _k32.GlobalFree(buf)
+            present = {fmt for fmt, _ in snapshot}
+            _set_items(list(snapshot)
+                       + [m for m in _PRIVATE_MARKS if m[0] not in present])
             return True
         except Exception:
             return False
@@ -363,6 +410,9 @@ else:  # 非 Windows：沒有這套 API，退回純文字行為
     def _clipboard_snapshot():
         return None
 
+    def _write_sentinel() -> bool:
+        return False
+
     def _clipboard_restore(snapshot) -> bool:
         return False
 
@@ -374,9 +424,29 @@ class UserIsTyping(RuntimeError):
     """使用者正在用鍵盤做事，這次自動取字必須放棄。"""
 
 
+# 同一時間只能有一次取字在借用剪貼簿。三擊是雙擊的延續，會在第一次
+# 取字還沒還原前就觸發第二次；兩次交錯時，第二次備份到的是第一次寫進去
+# 的哨兵或選字，最後「還原」回去的就不是使用者原本複製的東西 ——
+# 使用者複製的內容就這樣不見了。所以一律排隊。
+_CAPTURE_LOCK = threading.Lock()
+
+
 def get_selection(timeout: float = 0.7, restore: bool = True,
                   pre_delay: float = 0.05, release_modifiers: bool = True,
                   abort_if_typing: bool = False) -> str:
+    """見 _get_selection_locked。前一次取字還沒做完時，排隊等它還原剪貼簿。"""
+    if not _CAPTURE_LOCK.acquire(timeout=3.0):
+        return ""
+    try:
+        return _get_selection_locked(timeout, restore, pre_delay,
+                                     release_modifiers, abort_if_typing)
+    finally:
+        _CAPTURE_LOCK.release()
+
+
+def _get_selection_locked(timeout: float = 0.7, restore: bool = True,
+                          pre_delay: float = 0.05, release_modifiers: bool = True,
+                          abort_if_typing: bool = False) -> str:
     """送出 Ctrl+C 取得選取文字；沒有選取時回傳空字串。
 
     pre_delay
@@ -405,7 +475,8 @@ def get_selection(timeout: float = 0.7, restore: bool = True,
         if not _clipboard_restore(snapshot):
             _write_clipboard(backup)
 
-    _write_clipboard(SENTINEL)
+    if not _write_sentinel():
+        _write_clipboard(SENTINEL)
 
     if release_modifiers:
         _release_modifiers()
