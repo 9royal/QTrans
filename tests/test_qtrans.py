@@ -6,6 +6,7 @@
 import json
 import os
 import sys
+import time
 import pathlib
 import tempfile
 import threading
@@ -1563,6 +1564,62 @@ def t_file_manager_rename_box_still_works():
         capture._foreground_class, capture._foreground_process, capture._focus_class = olds
 
 
+def t_badge_hides_on_click_elsewhere():
+    """取消選取（點別的地方）時，小圖示要立刻收起，不等計時器。"""
+    class Geo:
+        def __init__(self, inside): self.inside = inside
+        def contains(self, _p): return self.inside
+    class Badge:
+        def __init__(self, inside): self.vis, self.inside = True, inside
+        def isVisible(self): return self.vis
+        def frameGeometry(self): return Geo(self.inside)
+        def hide(self): self.vis = False
+    class A:
+        _badge_pending = True
+        _dismiss_badge_on_click = appmod.QTransApp._dismiss_badge_on_click
+    a = A(); a.badge = Badge(inside=False)
+    appmod.QTransApp._on_hotkey_action(a, "mouse_down")
+    assert not a.badge.vis and not a._badge_pending
+    b = A(); b.badge = Badge(inside=True)
+    appmod.QTransApp._on_hotkey_action(b, "mouse_down")
+    assert b.badge.vis, "按在圖示上卻把圖示收掉了"
+
+
+def t_capture_is_serialized():
+    """雙擊接著三擊會連續觸發兩次取字；兩次不可以交錯借用剪貼簿。"""
+    import threading as th
+    active, overlap = [0], []
+    old = capture._get_selection_locked
+    def fake(*a, **k):
+        active[0] += 1
+        if active[0] > 1:
+            overlap.append(1)
+        time.sleep(0.05)
+        active[0] -= 1
+        return "x"
+    capture._get_selection_locked = fake
+    try:
+        ts = [th.Thread(target=capture.get_selection) for _ in range(3)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+    finally:
+        capture._get_selection_locked = old
+    assert not overlap, "兩次取字同時借用了剪貼簿"
+
+
+def t_clipboard_writes_marked_private():
+    """哨兵與還原都要標記成不進 Win+V 歷程記錄、不同步雲端。"""
+    import inspect
+    src = inspect.getsource(capture)
+    for name in ("ExcludeClipboardContentFromMonitorProcessing",
+                 "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
+        assert name in src, name
+    sel = src.split("def _get_selection_locked(")[1].split("\ndef ")[0]
+    assert "_write_sentinel()" in sel
+    restore = src.split("def _clipboard_restore")[1].split("\n    def ")[0]
+    assert "_PRIVATE_MARKS" in restore
+
+
 def t_sel_skips_too_short_and_long():
     app = _SelApp(_sel_cfg())
     app._handle_mouse_selection("a")
@@ -1601,6 +1658,9 @@ run([("選取：關閉時無反應", t_sel_disabled_does_nothing),
      ("選取：檔案總管／桌面／對話框不自動取字", t_passive_capture_skips_file_manager),
      ("選取：中文也顯示譯（中翻英）＋解釋", t_sel_target_language_shows_both_when_auto_swap),
      ("選取：重新命名框照常反應", t_file_manager_rename_box_still_works),
+     ("小圖示：點別處立刻收起", t_badge_hides_on_click_elsewhere),
+     ("剪貼簿：取字一次一個，不交錯", t_capture_is_serialized),
+     ("剪貼簿：借用時不進歷程記錄", t_clipboard_writes_marked_private),
      ("選取：略過過短過長", t_sel_skips_too_short_and_long),
      ("選取：略過非文字", t_sel_skips_non_text)])
 
@@ -3278,7 +3338,7 @@ def t_capture_snapshots_every_format():
     assert "_clipboard_snapshot" in src and "_clipboard_restore" in src, \
         "沒有全格式快照機制"
 
-    sel = src.split("def get_selection(")[1].split("\ndef ")[0]
+    sel = src.split("def _get_selection_locked(")[1].split("\ndef ")[0]
     assert "_clipboard_snapshot()" in sel, "get_selection 沒有做全格式快照"
     assert "_clipboard_restore(snapshot)" in sel, \
         "get_selection 沒有用全格式還原"
@@ -3317,7 +3377,9 @@ def t_capture_does_not_free_handed_over_memory():
     from qtrans import capture as cap
 
     src = inspect.getsource(cap)
-    restore = src.split("def _clipboard_restore")[1].split("\n    def ")[0]
+    restore = src.split("def _set_items")[1].split("\n    def ")[0]
+    assert "_set_items(" in src.split("def _clipboard_restore")[1].split("\n    def ")[0], \
+        "還原沒有走 _set_items"
     assert "if not _user32.SetClipboardData(fmt, buf):" in restore, \
         "沒有檢查 SetClipboardData 的結果"
     after = restore.split("if not _user32.SetClipboardData(fmt, buf):")[1]

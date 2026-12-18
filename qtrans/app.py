@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from . import capture
@@ -280,6 +281,9 @@ class QTransApp(QObject):
 
     # ------------------------------------------------------------ 熱鍵動作
     def _on_hotkey_action(self, action: str) -> None:
+        if action == "mouse_down":
+            self._dismiss_badge_on_click()
+            return
         if action == "double_ctrl":
             action = "main"
 
@@ -459,6 +463,16 @@ class QTransApp(QObject):
             self._speak(text, guess_lang(text))
         else:
             self.badge.pop_at_cursor(translate=not explain_only, explain=can_explain)
+
+    def _dismiss_badge_on_click(self) -> None:
+        """在小圖示以外的地方按下滑鼠（通常是取消選取），圖示立刻收起。"""
+        badge = self.badge
+        if not badge.isVisible():
+            return
+        if badge.frameGeometry().contains(QCursor.pos()):
+            return          # 按的就是圖示本身，交給按鈕處理
+        badge.hide()
+        self._badge_pending = False
 
     def _deferred_selection(self) -> None:
         """Office 類程式裡選了東西：先只顯示小圖示，不碰剪貼簿。

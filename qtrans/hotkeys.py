@@ -399,6 +399,11 @@ if IS_WINDOWS:
                         return _user32.CallNextHookEx(
                             self._mouse_hook, n_code, w_param, l_param)
 
+                    if w_param in _MOUSE_BUTTON_MESSAGES:
+                        # 讓小圖示在「點別的地方、取消選取」的當下就收起，
+                        # 不要等計時器跑完才消失。
+                        self._fire("mouse_down")
+
                     if w_param == WM_LBUTTONDOWN:
                         ms = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                         self._clicks.down(ms.pt.x, ms.pt.y)
